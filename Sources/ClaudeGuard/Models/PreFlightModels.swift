@@ -43,6 +43,7 @@ struct PreFlightItemResult: Identifiable, Equatable, Sendable {
     var detail: String
     var latencyMs: Int?
     var hasResidualClaudeProcess: Bool
+    var hasAliveControlledClaude: Bool = false
     var checkedAt: Date?
 
     var id: Int { kind.rawValue }
@@ -55,6 +56,7 @@ struct PreFlightItemResult: Identifiable, Equatable, Sendable {
             detail: "",
             latencyMs: nil,
             hasResidualClaudeProcess: false,
+            hasAliveControlledClaude: false,
             checkedAt: nil
         )
     }
@@ -67,6 +69,7 @@ struct PreFlightItemResult: Identifiable, Equatable, Sendable {
             detail: "",
             latencyMs: nil,
             hasResidualClaudeProcess: false,
+            hasAliveControlledClaude: false,
             checkedAt: nil
         )
     }
@@ -109,11 +112,16 @@ struct PreFlightReport: Equatable, Sendable {
         items.contains(where: { $0.hasResidualClaudeProcess })
     }
 
+    var hasAliveControlledClaude: Bool {
+        items.contains(where: { $0.hasAliveControlledClaude })
+    }
+
     var canPassGate: Bool {
         guard items.count == PreFlightCheckKind.allCases.count else { return false }
         let mandatoryKinds: Set<PreFlightCheckKind> = [.localPort, .exitIp, .regionPolicy, .anthropicTls]
         for item in items {
             if item.hasResidualClaudeProcess { return false }
+            if item.status == .failed { return false }
             if mandatoryKinds.contains(item.kind) {
                 if item.status != .passed { return false }
             } else {

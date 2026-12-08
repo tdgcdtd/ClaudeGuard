@@ -74,9 +74,24 @@ struct StatusPopoverView: View {
             return ("exclamationmark.shield.fill", "核心安全已通过（含非阻断提醒）", warn, .orange)
         case .blockedPreFlight(let reason):
             return ("xmark.shield.fill", "环境异常，已禁止启动", reason, .red)
-        case .guarding(_, let presetId, let pidCount, _):
+        case .guarding(_, let presetId, let pidCount, let childCount, let sentinelPort, _):
             let presetName = coordinator.config.preset(for: presetId)?.name ?? presetId
-            return ("lock.shield.fill", "安全 · 守护中（\(presetName)）", "三层实时监控运行中 · 已托管 \(pidCount) 个进程", .green)
+            let childSuffix = childCount > 0 ? " + \(childCount) 衍生子进程" : ""
+            let sentinelSuffix = sentinelPort.map { " · 哨兵 :\($0)" } ?? ""
+            return (
+                "lock.shield.fill",
+                "安全 · 守护中（\(presetName)）",
+                "三层实时监控运行中 · 托管 \(pidCount) 进程\(childSuffix)\(sentinelSuffix)",
+                .green
+            )
+        case .frozenOnWake(let presetId, let frozenPids, let reason):
+            let presetName = coordinator.config.preset(for: presetId)?.name ?? presetId
+            return (
+                "pause.circle.fill",
+                "已安全冻结（\(presetName) · \(frozenPids.count) 进程）",
+                reason,
+                .orange
+            )
         case .killSwitchLocked(let reason, let detail, _):
             return ("bolt.shield.fill", "已触发熔断：\(reason)", "\(detail) — 请排查后点击「重新体检」解锁", .red)
         }
@@ -101,7 +116,7 @@ struct StatusPopoverView: View {
                     }
                 }
                 .labelsHidden()
-                .disabled(coordinator.phase.isGuarding || coordinator.isBusyLaunching)
+                .disabled(coordinator.phase.isGuarding || coordinator.phase.isFrozen || coordinator.isBusyLaunching)
             }
 
             HStack(spacing: 6) {
@@ -192,7 +207,7 @@ struct StatusPopoverView: View {
 
                             Spacer(minLength: 4)
 
-                            if item.hasResidualClaudeProcess && !coordinator.phase.isGuarding {
+                            if item.hasResidualClaudeProcess && !coordinator.phase.isGuarding && !coordinator.phase.isFrozen {
                                 Button("一键清理") {
                                     coordinator.cleanResidualProcesses()
                                 }
@@ -200,6 +215,16 @@ struct StatusPopoverView: View {
                                 .buttonStyle(.borderedProminent)
                                 .tint(.red)
                             }
+                        }
+
+                        if (item.status == .failed || item.status == .warning),
+                           !item.detail.isEmpty,
+                           item.detail != item.summary {
+                            Text(item.detail)
+                                .font(.system(size: 10))
+                                .foregroundColor(.secondary)
+                                .lineLimit(2)
+                                .truncationMode(.tail)
                         }
                     }
                 }
@@ -209,6 +234,7 @@ struct StatusPopoverView: View {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(Color(nsColor: .controlBackgroundColor).opacity(0.75))
                 )
+                .help(item.detail.isEmpty ? item.summary : item.detail)
             }
         }
     }
@@ -250,7 +276,7 @@ struct StatusPopoverView: View {
 
     @ViewBuilder
     private var actionSection: some View {
-        if case .guarding(let startedAt, _, let pidCount, let lastIpVerifiedAt) = coordinator.phase {
+        if case .guarding(let startedAt, _, let pidCount, let childCount, let sentinelPort, let lastIpVerifiedAt) = coordinator.phase {
             VStack(spacing: 8) {
                 Button {
                     coordinator.triggerEmergencyKillSwitch(
@@ -274,16 +300,55 @@ struct StatusPopoverView: View {
                     let elapsed = max(0, Int(context.date.timeIntervalSince(startedAt)))
                     let durationText = formatDuration(elapsed)
                     let ipTimeText = lastIpVerifiedAt.map { Self.timeFormatter.string(from: $0) } ?? "等待复验"
+                    let childText = childCount > 0 ? "+\(childCount)子" : ""
+                    let sentinelText = sentinelPort.map { " · :\($0)" } ?? ""
                     HStack {
                         Text("已守护 \(durationText)")
                         Text("·")
-                        Text("进程 \(pidCount)")
+                        Text("进程 \(pidCount)\(childText)\(sentinelText)")
                         Spacer()
-                        Text("上次出口复验: \(ipTimeText)")
+                        Text("出口复验: \(ipTimeText)")
                     }
-                    .font(.system(size: 11, design: .monospaced))
+                    .font(.system(size: 10.5, design: .monospaced))
                     .foregroundColor(.secondary)
                 }
+            }
+        } else if case .frozenOnWake(_, let frozenPids, _) = coordinator.phase {
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button {
+                        coordinator.retryUnfreezeFrozenClaude()
+                    } label: {
+                        HStack {
+                            Image(systemName: "play.circle.fill")
+                            Text("重新体检并解冻")
+                                .fontWeight(.semibold)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                    .controlSize(.large)
+
+                    Button {
+                        coordinator.triggerEmergencyKillSwitch(
+                            reason: "用户手动强杀已冻结的 Claude Desktop",
+                            detail: "原冻结 PID 数: \(frozenPids.count)"
+                        )
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "bolt.slash.fill")
+                            Text("立即强杀")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .controlSize(.large)
+                }
+
+                Text("当前已由内核 SIGSTOP 冻结 \(frozenPids.count) 个进程（唤醒期间零发包）")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
             }
         } else {
             HStack(spacing: 8) {
@@ -341,6 +406,15 @@ struct StatusPopoverView: View {
                 set: { coordinator.updateToggle(killDesktopOnSleep: $0) }
             ))
             .font(.system(size: 11.5))
+
+            if !coordinator.config.killDesktopOnSleep {
+                Toggle("改为合盖前 SIGSTOP 冻结保活（唤醒复检通过后自动解冻）", isOn: Binding(
+                    get: { coordinator.config.freezeDesktopOnSleep },
+                    set: { coordinator.updateToggle(freezeDesktopOnSleep: $0) }
+                ))
+                .font(.system(size: 11))
+                .padding(.leading, 14)
+            }
 
             Toggle("合盖休眠前同时关闭 Donut Browser", isOn: Binding(
                 get: { coordinator.config.killDonutOnSleep },

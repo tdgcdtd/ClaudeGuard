@@ -33,9 +33,11 @@ struct ProxyPreset: Codable, Identifiable, Equatable, Sendable {
         let cleanedIp = expectedExitIp.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanedCountry = expectedCountry.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let cleanedTz = expectedTimezone.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         return ProxyPreset(
-            id: id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? UUID().uuidString : id.trimmingCharacters(in: .whitespacesAndNewlines),
-            name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未命名预设" : name.trimmingCharacters(in: .whitespacesAndNewlines),
+            id: cleanedId.isEmpty ? UUID().uuidString.lowercased() : cleanedId,
+            name: cleanedName.isEmpty ? "未命名预设" : cleanedName,
             proxyHost: cleanedHost.isEmpty ? "127.0.0.1" : cleanedHost,
             proxyPort: (1...65535).contains(proxyPort) ? proxyPort : 17892,
             expectedExitIp: cleanedIp,
@@ -58,6 +60,104 @@ struct AppConfig: Codable, Equatable, Sendable {
     var fastProbeIntervalSec: Int
     var socketAuditIntervalSec: Int
     var exitIpVerifyIntervalSec: Int
+
+    // v2.0.0 新增安全增强选项（向后兼容旧版 config.json）
+    var useLocalSentinelProxy: Bool
+    var blockOnIpv6Leak: Bool
+    var freezeDesktopOnSleep: Bool
+    var auditDerivedChildProcesses: Bool
+    var killClaudeOnChildLeak: Bool
+    var allowedLocalIpcPorts: [Int]
+    var clashControllerUrl: String
+    var clashControllerSecret: String
+
+    enum CodingKeys: String, CodingKey {
+        case activeDesktopPresetId
+        case lastLaunchedDesktopPresetId
+        case presets
+        case blockedCountries
+        case claudeAppPath
+        case killDesktopOnSleep
+        case killDonutOnSleep
+        case guardRogueLaunch
+        case fastProbeIntervalSec
+        case socketAuditIntervalSec
+        case exitIpVerifyIntervalSec
+        case useLocalSentinelProxy
+        case blockOnIpv6Leak
+        case freezeDesktopOnSleep
+        case auditDerivedChildProcesses
+        case killClaudeOnChildLeak
+        case allowedLocalIpcPorts
+        case clashControllerUrl
+        case clashControllerSecret
+    }
+
+    init(
+        activeDesktopPresetId: String,
+        lastLaunchedDesktopPresetId: String,
+        presets: [ProxyPreset],
+        blockedCountries: [String],
+        claudeAppPath: String,
+        killDesktopOnSleep: Bool,
+        killDonutOnSleep: Bool,
+        guardRogueLaunch: Bool,
+        fastProbeIntervalSec: Int,
+        socketAuditIntervalSec: Int,
+        exitIpVerifyIntervalSec: Int,
+        useLocalSentinelProxy: Bool = true,
+        blockOnIpv6Leak: Bool = true,
+        freezeDesktopOnSleep: Bool = true,
+        auditDerivedChildProcesses: Bool = true,
+        killClaudeOnChildLeak: Bool = false,
+        allowedLocalIpcPorts: [Int] = [],
+        clashControllerUrl: String = "",
+        clashControllerSecret: String = ""
+    ) {
+        self.activeDesktopPresetId = activeDesktopPresetId
+        self.lastLaunchedDesktopPresetId = lastLaunchedDesktopPresetId
+        self.presets = presets
+        self.blockedCountries = blockedCountries
+        self.claudeAppPath = claudeAppPath
+        self.killDesktopOnSleep = killDesktopOnSleep
+        self.killDonutOnSleep = killDonutOnSleep
+        self.guardRogueLaunch = guardRogueLaunch
+        self.fastProbeIntervalSec = fastProbeIntervalSec
+        self.socketAuditIntervalSec = socketAuditIntervalSec
+        self.exitIpVerifyIntervalSec = exitIpVerifyIntervalSec
+        self.useLocalSentinelProxy = useLocalSentinelProxy
+        self.blockOnIpv6Leak = blockOnIpv6Leak
+        self.freezeDesktopOnSleep = freezeDesktopOnSleep
+        self.auditDerivedChildProcesses = auditDerivedChildProcesses
+        self.killClaudeOnChildLeak = killClaudeOnChildLeak
+        self.allowedLocalIpcPorts = allowedLocalIpcPorts
+        self.clashControllerUrl = clashControllerUrl
+        self.clashControllerSecret = clashControllerSecret
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let def = AppConfig.defaultConfig
+        self.activeDesktopPresetId = try c.decodeIfPresent(String.self, forKey: .activeDesktopPresetId) ?? def.activeDesktopPresetId
+        self.lastLaunchedDesktopPresetId = try c.decodeIfPresent(String.self, forKey: .lastLaunchedDesktopPresetId) ?? def.lastLaunchedDesktopPresetId
+        self.presets = try c.decodeIfPresent([ProxyPreset].self, forKey: .presets) ?? def.presets
+        self.blockedCountries = try c.decodeIfPresent([String].self, forKey: .blockedCountries) ?? def.blockedCountries
+        self.claudeAppPath = try c.decodeIfPresent(String.self, forKey: .claudeAppPath) ?? def.claudeAppPath
+        self.killDesktopOnSleep = try c.decodeIfPresent(Bool.self, forKey: .killDesktopOnSleep) ?? def.killDesktopOnSleep
+        self.killDonutOnSleep = try c.decodeIfPresent(Bool.self, forKey: .killDonutOnSleep) ?? def.killDonutOnSleep
+        self.guardRogueLaunch = try c.decodeIfPresent(Bool.self, forKey: .guardRogueLaunch) ?? def.guardRogueLaunch
+        self.fastProbeIntervalSec = try c.decodeIfPresent(Int.self, forKey: .fastProbeIntervalSec) ?? def.fastProbeIntervalSec
+        self.socketAuditIntervalSec = try c.decodeIfPresent(Int.self, forKey: .socketAuditIntervalSec) ?? def.socketAuditIntervalSec
+        self.exitIpVerifyIntervalSec = try c.decodeIfPresent(Int.self, forKey: .exitIpVerifyIntervalSec) ?? def.exitIpVerifyIntervalSec
+        self.useLocalSentinelProxy = try c.decodeIfPresent(Bool.self, forKey: .useLocalSentinelProxy) ?? def.useLocalSentinelProxy
+        self.blockOnIpv6Leak = try c.decodeIfPresent(Bool.self, forKey: .blockOnIpv6Leak) ?? def.blockOnIpv6Leak
+        self.freezeDesktopOnSleep = try c.decodeIfPresent(Bool.self, forKey: .freezeDesktopOnSleep) ?? def.freezeDesktopOnSleep
+        self.auditDerivedChildProcesses = try c.decodeIfPresent(Bool.self, forKey: .auditDerivedChildProcesses) ?? def.auditDerivedChildProcesses
+        self.killClaudeOnChildLeak = try c.decodeIfPresent(Bool.self, forKey: .killClaudeOnChildLeak) ?? def.killClaudeOnChildLeak
+        self.allowedLocalIpcPorts = try c.decodeIfPresent([Int].self, forKey: .allowedLocalIpcPorts) ?? def.allowedLocalIpcPorts
+        self.clashControllerUrl = try c.decodeIfPresent(String.self, forKey: .clashControllerUrl) ?? def.clashControllerUrl
+        self.clashControllerSecret = try c.decodeIfPresent(String.self, forKey: .clashControllerSecret) ?? def.clashControllerSecret
+    }
 
     static let defaultPresets: [ProxyPreset] = [
         ProxyPreset(
@@ -93,7 +193,15 @@ struct AppConfig: Codable, Equatable, Sendable {
         guardRogueLaunch: true,
         fastProbeIntervalSec: 2,
         socketAuditIntervalSec: 3,
-        exitIpVerifyIntervalSec: 25
+        exitIpVerifyIntervalSec: 25,
+        useLocalSentinelProxy: true,
+        blockOnIpv6Leak: true,
+        freezeDesktopOnSleep: true,
+        auditDerivedChildProcesses: true,
+        killClaudeOnChildLeak: false,
+        allowedLocalIpcPorts: [],
+        clashControllerUrl: "",
+        clashControllerSecret: ""
     )
 
     var activePreset: ProxyPreset {
@@ -112,7 +220,22 @@ struct AppConfig: Codable, Equatable, Sendable {
 
     func sanitized() -> AppConfig {
         var copy = self
-        var cleanedPresets = presets.map { $0.sanitized() }
+        var cleanedPresets: [ProxyPreset] = []
+        var seenIds: Set<String> = []
+
+        for rawPreset in presets {
+            var p = rawPreset.sanitized()
+            if seenIds.contains(p.id) {
+                var suffix = 2
+                while seenIds.contains("\(p.id)-\(suffix)") {
+                    suffix += 1
+                }
+                p.id = "\(p.id)-\(suffix)"
+            }
+            seenIds.insert(p.id)
+            cleanedPresets.append(p)
+        }
+
         if cleanedPresets.isEmpty {
             cleanedPresets = Self.defaultPresets
         }
@@ -128,6 +251,9 @@ struct AppConfig: Codable, Equatable, Sendable {
         copy.fastProbeIntervalSec = max(1, fastProbeIntervalSec)
         copy.socketAuditIntervalSec = max(1, socketAuditIntervalSec)
         copy.exitIpVerifyIntervalSec = max(5, exitIpVerifyIntervalSec)
+        copy.allowedLocalIpcPorts = Array(Set(allowedLocalIpcPorts.filter { (1...65535).contains($0) })).sorted()
+        copy.clashControllerUrl = clashControllerUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.clashControllerSecret = clashControllerSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         return copy
     }
 }

@@ -6,11 +6,28 @@ enum GuardPhase: Equatable, Sendable {
     case readySafe
     case readyWithWarning(String)
     case blockedPreFlight(String)
-    case guarding(startedAt: Date, presetId: String, controlledPidCount: Int, lastIpVerifiedAt: Date?)
+    case guarding(
+        startedAt: Date,
+        presetId: String,
+        controlledPidCount: Int,
+        ring2ChildCount: Int,
+        sentinelPort: Int?,
+        lastIpVerifiedAt: Date?
+    )
+    case frozenOnWake(
+        presetId: String,
+        frozenPids: [pid_t],
+        reason: String
+    )
     case killSwitchLocked(reason: String, detail: String, triggeredAt: Date)
 
     var isGuarding: Bool {
         if case .guarding = self { return true }
+        return false
+    }
+
+    var isFrozen: Bool {
+        if case .frozenOnWake = self { return true }
         return false
     }
 
@@ -23,7 +40,7 @@ enum GuardPhase: Equatable, Sendable {
         switch self {
         case .readySafe, .readyWithWarning:
             return true
-        case .checking, .wakingUp, .blockedPreFlight, .guarding, .killSwitchLocked:
+        case .checking, .wakingUp, .blockedPreFlight, .guarding, .frozenOnWake, .killSwitchLocked:
             return false
         }
     }
@@ -32,7 +49,7 @@ enum GuardPhase: Equatable, Sendable {
         switch self {
         case .readySafe, .guarding:
             return .green
-        case .checking, .wakingUp, .readyWithWarning:
+        case .checking, .wakingUp, .readyWithWarning, .frozenOnWake:
             return .yellow
         case .blockedPreFlight, .killSwitchLocked:
             return .red

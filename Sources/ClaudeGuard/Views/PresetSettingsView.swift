@@ -1,26 +1,41 @@
 import SwiftUI
 import AppKit
 
+struct EditablePresetRow: Identifiable, Equatable {
+    let rowId: UUID
+    var preset: ProxyPreset
+
+    var id: UUID { rowId }
+}
+
 @MainActor
 final class PresetSettingsDraft: ObservableObject {
     @Published var draftConfig: AppConfig
-    @Published var selectedPresetId: String
+    @Published var presetRows: [EditablePresetRow]
+    @Published var selectedRowId: UUID?
     @Published var blockedCountriesText: String
+    @Published var allowedLocalIpcPortsText: String
     @Published var feedbackMessage: String?
 
     init(coordinator: GuardCoordinator) {
         let cfg = coordinator.config
         self.draftConfig = cfg
-        self.selectedPresetId = cfg.activeDesktopPresetId
+        let rows = cfg.presets.map { EditablePresetRow(rowId: UUID(), preset: $0) }
+        self.presetRows = rows
+        self.selectedRowId = rows.first(where: { $0.preset.id == cfg.activeDesktopPresetId })?.rowId ?? rows.first?.rowId
         self.blockedCountriesText = cfg.blockedCountries.joined(separator: ", ")
+        self.allowedLocalIpcPortsText = cfg.allowedLocalIpcPorts.map(String.init).joined(separator: ", ")
         self.feedbackMessage = nil
     }
 
     func syncFromCoordinator(_ coordinator: GuardCoordinator) {
         let cfg = coordinator.config
         self.draftConfig = cfg
-        self.selectedPresetId = cfg.activeDesktopPresetId
+        let rows = cfg.presets.map { EditablePresetRow(rowId: UUID(), preset: $0) }
+        self.presetRows = rows
+        self.selectedRowId = rows.first(where: { $0.preset.id == cfg.activeDesktopPresetId })?.rowId ?? rows.first?.rowId
         self.blockedCountriesText = cfg.blockedCountries.joined(separator: ", ")
+        self.allowedLocalIpcPortsText = cfg.allowedLocalIpcPorts.map(String.init).joined(separator: ", ")
         self.feedbackMessage = nil
     }
 }
@@ -36,13 +51,21 @@ struct PresetSettingsView: View {
                 Divider()
                 presetDetailEditor
             }
+            .frame(minHeight: 245)
+
             Divider()
-            globalSettingsSection
+
+            ScrollView {
+                globalSettingsSection
+                    .padding(.vertical, 2)
+            }
+            .frame(maxHeight: 250)
+
             Divider()
             footerToolbar
         }
         .padding(14)
-        .frame(minWidth: 660, minHeight: 460)
+        .frame(minWidth: 700, minHeight: 560)
     }
 
     private var presetSidebar: some View {
@@ -50,19 +73,19 @@ struct PresetSettingsView: View {
             Text("代理预设列表")
                 .font(.headline)
 
-            List(selection: $draft.selectedPresetId) {
-                ForEach(draft.draftConfig.presets) { preset in
+            List(selection: $draft.selectedRowId) {
+                ForEach(draft.presetRows) { row in
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(preset.name)
+                        Text(row.preset.name.isEmpty ? row.preset.id : row.preset.name)
                             .font(.system(size: 12.5, weight: .medium))
-                        Text("\(preset.socks5Endpoint) → \(preset.expectedCountry)")
+                        Text("\(row.preset.socks5Endpoint) → \(row.preset.expectedCountry)")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(.secondary)
                     }
-                    .tag(preset.id)
+                    .tag(row.rowId)
                 }
             }
-            .frame(width: 210)
+            .frame(width: 215)
             .listStyle(.bordered)
 
             HStack {
@@ -72,23 +95,24 @@ struct PresetSettingsView: View {
                 Button("删除") {
                     deleteSelectedPreset()
                 }
-                .disabled(draft.draftConfig.presets.count <= 1)
+                .disabled(draft.presetRows.count <= 1)
             }
         }
     }
 
     @ViewBuilder
     private var presetDetailEditor: some View {
-        if let index = draft.draftConfig.presets.firstIndex(where: { $0.id == draft.selectedPresetId }) {
+        if let selectedRowId = draft.selectedRowId,
+           let index = draft.presetRows.firstIndex(where: { $0.rowId == selectedRowId }) {
             Form {
-                TextField("预设 ID (唯一标识):", text: $draft.draftConfig.presets[index].id)
-                TextField("显示名称:", text: $draft.draftConfig.presets[index].name)
-                TextField("代理 Host:", text: $draft.draftConfig.presets[index].proxyHost)
-                TextField("代理端口 (Port):", value: $draft.draftConfig.presets[index].proxyPort, format: .number)
-                TextField("期望出口 IP:", text: $draft.draftConfig.presets[index].expectedExitIp)
-                TextField("期望国家码 (如 JP/US):", text: $draft.draftConfig.presets[index].expectedCountry)
-                TextField("期望时区 (如 Asia/Tokyo):", text: $draft.draftConfig.presets[index].expectedTimezone)
-                Toggle("时区不一致时阻断启动 (strictTimezoneCheck)", isOn: $draft.draftConfig.presets[index].strictTimezoneCheck)
+                TextField("预设 ID (唯一标识):", text: $draft.presetRows[index].preset.id)
+                TextField("显示名称:", text: $draft.presetRows[index].preset.name)
+                TextField("代理 Host:", text: $draft.presetRows[index].preset.proxyHost)
+                TextField("代理端口 (Port):", value: $draft.presetRows[index].preset.proxyPort, format: .number)
+                TextField("期望出口 IP:", text: $draft.presetRows[index].preset.expectedExitIp)
+                TextField("期望国家码 (如 JP/US):", text: $draft.presetRows[index].preset.expectedCountry)
+                TextField("期望时区 (如 Asia/Tokyo):", text: $draft.presetRows[index].preset.expectedTimezone)
+                Toggle("时区不一致时阻断启动 (strictTimezoneCheck)", isOn: $draft.presetRows[index].preset.strictTimezoneCheck)
             }
             .formStyle(.grouped)
         } else {
@@ -100,16 +124,35 @@ struct PresetSettingsView: View {
 
     private var globalSettingsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
+            Text("高级防护与 v2.0 哨兵策略")
+                .font(.system(size: 12.5, weight: .semibold))
+
             HStack(spacing: 12) {
                 Text("受限国家码:")
-                    .frame(width: 90, alignment: .trailing)
+                    .frame(width: 115, alignment: .trailing)
                 TextField("CN, HK, MO, RU, KP, IR, SY", text: $draft.blockedCountriesText)
             }
             HStack(spacing: 12) {
                 Text("Claude 路径:")
-                    .frame(width: 90, alignment: .trailing)
+                    .frame(width: 115, alignment: .trailing)
                 TextField("/Applications/Claude.app", text: $draft.draftConfig.claudeAppPath)
             }
+            HStack(spacing: 12) {
+                Text("允许回环 IPC 端口:")
+                    .frame(width: 115, alignment: .trailing)
+                TextField("留空仅放行代理端口，可填逗号分隔端口号如 3000, 8080", text: $draft.allowedLocalIpcPortsText)
+            }
+            HStack(spacing: 12) {
+                Text("Clash API 地址:")
+                    .frame(width: 115, alignment: .trailing)
+                TextField("可选只读监控，如 http://127.0.0.1:9097（留空关闭）", text: $draft.draftConfig.clashControllerUrl)
+            }
+            HStack(spacing: 12) {
+                Text("Clash API Secret:")
+                    .frame(width: 115, alignment: .trailing)
+                SecureField("无鉴权留空", text: $draft.draftConfig.clashControllerSecret)
+            }
+
             HStack(spacing: 16) {
                 HStack {
                     Text("端口心跳(秒):")
@@ -128,6 +171,19 @@ struct PresetSettingsView: View {
                 }
                 Spacer()
             }
+            .padding(.leading, 12)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Toggle("启用内置双协议本地哨兵代理（推荐：0ms TCP RST 断闸 + 统一 HTTP/SOCKS5 代理 + 拦截 L7 IPv6）", isOn: $draft.draftConfig.useLocalSentinelProxy)
+                Toggle("检测到 IPv6 出口泄露时阻断启动（推荐开启）", isOn: $draft.draftConfig.blockOnIpv6Leak)
+                Toggle("未启用休眠强杀时，合盖自动 SIGSTOP 冻结 Claude 进程（唤醒复检通过后自动解冻）", isOn: $draft.draftConfig.freezeDesktopOnSleep)
+                Toggle("启用 Ring 2 衍生子进程审计（审计 MCP / Node 等由 Claude 派生的子进程直连）", isOn: $draft.draftConfig.auditDerivedChildProcesses)
+                Toggle("Ring 2 衍生子进程直连泄露时连带熔断 Claude 主进程（默认仅强杀泄露子进程并告警）", isOn: $draft.draftConfig.killClaudeOnChildLeak)
+                    .disabled(!draft.draftConfig.auditDerivedChildProcesses)
+                    .padding(.leading, 16)
+            }
+            .toggleStyle(.checkbox)
+            .padding(.top, 2)
         }
         .font(.system(size: 12))
     }
@@ -170,30 +226,46 @@ struct PresetSettingsView: View {
             expectedTimezone: "Asia/Tokyo",
             strictTimezoneCheck: false
         )
-        draft.draftConfig.presets.append(newPreset)
-        draft.selectedPresetId = newPreset.id
+        let newRow = EditablePresetRow(rowId: UUID(), preset: newPreset)
+        draft.presetRows.append(newRow)
+        draft.selectedRowId = newRow.rowId
     }
 
     private func deleteSelectedPreset() {
-        guard draft.draftConfig.presets.count > 1 else { return }
-        draft.draftConfig.presets.removeAll { $0.id == draft.selectedPresetId }
-        if let first = draft.draftConfig.presets.first {
-            draft.selectedPresetId = first.id
-        }
+        guard draft.presetRows.count > 1, let selectedRowId = draft.selectedRowId else { return }
+        draft.presetRows.removeAll { $0.rowId == selectedRowId }
+        draft.selectedRowId = draft.presetRows.first?.rowId
     }
 
     private func saveChanges() {
+        let selectedIndex = draft.selectedRowId.flatMap { rowId in
+            draft.presetRows.firstIndex(where: { $0.rowId == rowId })
+        }
+
         var updated = draft.draftConfig
+        updated.presets = draft.presetRows.map(\.preset)
         updated.blockedCountries = draft.blockedCountriesText
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
             .filter { !$0.isEmpty }
+        updated.allowedLocalIpcPorts = draft.allowedLocalIpcPortsText
+            .split(separator: ",")
+            .compactMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            .filter { (1...65535).contains($0) }
 
-        if let currentSelected = updated.presets.first(where: { $0.id == draft.selectedPresetId }) {
-            draft.selectedPresetId = currentSelected.sanitized().id
-        }
         coordinator.applyUpdatedConfig(updated)
-        draft.draftConfig = coordinator.config
+
+        let savedConfig = coordinator.config
+        let refreshedRows = savedConfig.presets.map { EditablePresetRow(rowId: UUID(), preset: $0) }
+        draft.draftConfig = savedConfig
+        draft.presetRows = refreshedRows
+        if let idx = selectedIndex, refreshedRows.indices.contains(idx) {
+            draft.selectedRowId = refreshedRows[idx].rowId
+        } else {
+            draft.selectedRowId = refreshedRows.first(where: { $0.preset.id == savedConfig.activeDesktopPresetId })?.rowId ?? refreshedRows.first?.rowId
+        }
+        draft.blockedCountriesText = savedConfig.blockedCountries.joined(separator: ", ")
+        draft.allowedLocalIpcPortsText = savedConfig.allowedLocalIpcPorts.map(String.init).joined(separator: ", ")
         draft.feedbackMessage = "配置已保存"
     }
 }

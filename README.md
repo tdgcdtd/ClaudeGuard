@@ -2,36 +2,53 @@
 
 macOS 原生超轻量级菜单栏安全守护工具（Apple Silicon / Intel 通用，macOS 13+），专为在 Clash Verge（TUN 模式 + 本地回环链式代理端口）环境下安全使用 **Claude Desktop**（并兼顾监控 **Donut Browser** 端口健康）而设计。
 
-核心闭环：**启动前 6 项 `socks5h` 全量环境体检 → 官方本地策略锁定与防泄露参数启动 → 运行期多维度实时监控与休眠保护 → 异常毫秒级 `SIGKILL` 熔断告警**。
+核心闭环：**启动前 6 项 `socks5h` 全量环境体检 → 内置双协议本地哨兵代理启动与官方策略库锁定 → 运行期 Ring 1/Ring 2 多维度监控与休眠冻结保护 → 异常 0ms TCP RST 断闸 + `SIGKILL` 熔断告警**。
 
 ---
 
-## 核心特性
+## v2.0.0 核心升级亮点
 
-- **纯原生零第三方依赖**：Swift 5.9+ / AppKit (`NSStatusItem` + `NSPopover`) + SwiftUI，无 Dock 图标（`LSUIElement = true`）；Popover 与辅助窗口懒加载且关闭即释放，后台空闲物理内存约 `13 MB`、CPU `0.0%`。
-- **零系统侵入**：不申请 `sudo`/root、不写入 `pf` 防火墙规则、不修改 Clash Verge 配置或 macOS 系统代理设置。
-- **防误杀安全红线**：进程枚举与熔断仅锁定 `com.anthropic.claudefordesktop` 或 `/Applications/Claude.app/` 下进程（基于 `libproc` + `KERN_PROCARGS2`），绝不误杀 `ClaudeGuard` 自身或终端 CLI。
-- **启动前 6 项全量体检（全走 `--socks5-hostname`）**：
-  1. `NWConnection` 本地监听端口存活与延迟探测（同时提供全预设端口胶囊条以便确认 Donut Browser 端口健康）
-  2. `https://claude.ai/cdn-cgi/trace` 与备用 `https://api.ipify.org` 出口 IP 100% 精确锁死校验
+- **内置纯原生双协议本地哨兵代理 (`LocalSentinelProxy`)**：
+  - 基于 macOS 原生 `Network.framework`，在 `127.0.0.1` 动态绑定随机端口，**同端口同时兼容 SOCKS5 与 HTTP CONNECT / Plain HTTP**，并统一经由上游 Clash Verge 的 `socks5h`（`ATYP=0x03` 远端解析 DNS）转发；
+  - 彻底解决纯 SOCKS5 端口与 Claude Desktop `egressProxyUrl`（要求 `http://`）及内置子进程环境变量不兼容的问题；
+  - 触发熔断时**先于进程信号执行 0ms `forceCancel()`（TCP RST）物理断闸**，并在 L7 协议层直接拦截原始 IPv6 目标连接，记录异常原始 IPv4 直连尝试。
+- **Ring 1 + Ring 2 分级进程与回环端口白名单审计**：
+  - **Ring 1**：严格锁定 `/Applications/Claude.app/`（含软链接归一化与动态 Helper 前缀）与 `com.anthropic.claudefordesktop` 全部进程，通过 Darwin `libproc`（带 `errno` 诊断、动态缓冲区扩容与 `lsof` 兜底，审计持续失败时自动 fail-closed）和严格**回环端口白名单**（自动识别 Claude 自身监听 IPC 端口，封堵串流到 Clash 默认 `7897` 或另一地区代理端口 `17891`）实现零盲区监控；
+  - **Ring 2**：借助进程启动时注入的 `CLAUDEGUARD_SESSION` 环境变量印记（`KERN_PROCARGS2` 读取）与 `ppid + startTime` 进程树，自动审计由 Claude 派生的 MCP / Node 等衍生子进程直连泄露（默认精准强杀泄露子进程并告警，可选连带熔断主进程）。
+- **休眠保活冻结闸门（`SIGSTOP` / `SIGCONT`）**：
+  - 默认合盖休眠前 0ms 断闸并直接 `SIGKILL` 切断 Claude Desktop（消除 300ms 临终发包窗口）；
+  - 当用户关闭「休眠强杀」时，默认启用 **休眠冻结保活**：合盖前挂起哨兵代理并发送内核级 `SIGSTOP` 冻结 Claude 进程，唤醒等待网络与 Clash Verge 稳定并自动通过全量复检后再 `SIGCONT` 无缝解冻（草稿不丢、唤醒瞬间零发包）；退出 ClaudeGuard 时自动清理/解冻，绝不遗留假死进程。
+- **可选只读 Clash Verge (Mihomo) External Controller 拓扑监听**：
+  - 在设置中填入本地只读控制地址（如 `http://127.0.0.1:9097`）后，仅通过只读 `GET /proxies` 感知代理组节点切换，第一时间触发紧急出口复验（不修改任何 Clash 配置）。
+- **全面安全加固**：
+  - 彻底封堵熔断锁定态并发绕过、`config.json` 损坏覆写（自动 `.corrupt.<timestamp>` 备份）、Chromium 尾部 `--proxy-server` / `--no-proxy-server` 参数覆盖、HTTP 502/429 错误页误报 IP 漂移、以及 `Claude-3p/configLibrary` 运行期篡改（`DispatchSource` 文件监控）。
+
+---
+
+## 核心特性与设计红线
+
+- **纯原生零第三方依赖**：Swift 5.9+ / AppKit (`NSStatusItem` + `NSPopover`) + SwiftUI + `Network`，无 Dock 图标（`LSUIElement = true`）；后台空闲真实物理内存（`footprint`）**< 35 MB**、空闲 CPU **< 0.5%**。
+- **零系统侵入**：不申请 `sudo`/root、不写入 `pf` 防火墙规则、不修改 Clash Verge 配置或 macOS 系统代理设置；退出后本机网络完全不受影响。
+- **防误杀安全红线**：Ring 1 熔断严格限定在 `com.anthropic.claudefordesktop` 或 `/Applications/Claude.app/`，绝不误杀 `ClaudeGuard` 自身、终端 CLI 或其他应用。
+- **启动前 6 项全量体检（全走 `--socks5-hostname` + `-q --noproxy ""`）**：
+  1. `NWConnection` 本地监听端口存活与延迟探测（同时提供全预设端口胶囊条确认 Donut Browser 端口健康）
+  2. `https://claude.ai/cdn-cgi/trace`（主）、`https://www.cloudflare.com/cdn-cgi/trace` 与 `https://api.ipify.org` 出口 IP 100% 精确锁死校验（严格 `IPv4Address`/`IPv6Address` 格式校验）
   3. 地区码校验与高风险地区（`CN`/`HK`/`MO`/`RU`/`KP`/`IR`/`SY`）强制拦截
-  4. 远程 DNS 解析可用性与 `curl -6` IPv6 穿透泄露检测
-  5. 未带代理参数的残留 Claude 进程扫描（提供一键清理）与时区核对（可选非阻断提醒或严格阻断）
+  4. 远程 DNS 解析可用性与 IPv6 穿透泄露检测（默认 `blockOnIpv6Leak: true` 阻断放行）
+  5. 未带代理参数的残留 Claude 进程扫描（提供一键清理）与时区核对（支持非阻断提醒或严格阻断）
   6. `https://claude.ai` 与 `https://api.anthropic.com` TLS 握手验证与耗时统计
 - **桌面端防串区锁 & 内置更新器直连封堵**：
   - 切换地区预设启动时强制弹出高危二次确认，防止手滑串号；
-  - 启动前自动同步 Claude Desktop 官方本地策略库（`~/Library/Application Support/Claude-3p/configLibrary/`），写入 `disableAutoUpdates: true`（阻断内置 `Squirrel.framework` / `NSURLSession` 绕过代理走系统 TUN 直连）与 `egressProxyUrl`（锁定 `defaultSession` 出口），并注入 `--proxy-server=socks5://...`、`--proxy-bypass-list=127.0.0.1;[::1];localhost` 与 `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`。
-- **运行期三层实时守护与休眠保护**：
-  - 常驻 `NWPathMonitor` 网络变更监听与 `NSWorkspace` 休眠/唤醒/应用启停事件（合盖前 `SIGTERM -> 300ms -> SIGKILL` 切断 Claude Desktop，可选同步关闭 Donut Browser；唤醒等待 3 秒自动复检）；
-  - 仅在 Claude Desktop 运行期激活高频巡检：`2s` 端口心跳、`3s` Darwin `libproc` Socket 直连泄露与越权启动审计、`25s` 上游出口复验（IP 漂移零容忍，单次超时 1.5s 后重试一次）。
-- **毫秒级熔断与留痕**：一旦检测到直连外网 Socket、出口 IP 漂移、本地代理断连或越权启动，立即 `SIGKILL` 强杀全部受控进程，菜单栏变红锁定、触发系统通知与 `Basso` 告警音，并记录至 `~/Library/Application Support/ClaudeGuard/events.log`。
+  - 启动前自动同步 Claude Desktop 官方本地策略库（`~/Library/Application Support/Claude-3p/configLibrary/`），写入 `disableAutoUpdates: true`（阻断内置 `Squirrel.framework` / `NSURLSession` 绕过代理直连）与 `egressProxyUrl`，同时向 Claude 注入 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NODE_USE_ENV_PROXY=1` 环境变量，启动后执行 6×250ms 密集突发审计消除冷启动真空期。
+
+> **安全边界说明**：由于遵循「零 root / 零 `pf` 防火墙 / 零系统侵入」红线，ClaudeGuard 属于用户态应用层安全哨兵（通过内置哨兵代理、官方策略库、`--proxy-server`、环境变量与秒级 `libproc` Socket 审计构建纵深防御）。对于极端情况下完全无视所有代理参数且在单次毫秒级短连接内就完成发送的第三方二进制程序，用户态轮询审计存在物理检测下限；如需内核级全阻断，须配合操作系统级防火墙策略。
 
 ---
 
 ## 安装方式
 
 ### 方式 1：直接下载预编译通用包（推荐）
-前往 [GitHub Releases](https://github.com/tdgcdtd/ClaudeGuard/releases) 下载 `ClaudeGuard-v1.0.0-macOS-universal.zip`，解压后将 `ClaudeGuard.app` 拖入 `/Applications` 即可。
+前往 [GitHub Releases](https://github.com/tdgcdtd/ClaudeGuard/releases) 下载 `ClaudeGuard-v2.0.0-macOS-universal.zip`，解压后将 `ClaudeGuard.app` 拖入 `/Applications` 即可。
 > 因使用本地 ad-hoc 签名，首次打开若提示无法验证开发者，可在系统「隐私与安全性」中点击「仍要打开」，或执行：
 > `xattr -cr /Applications/ClaudeGuard.app`
 
@@ -52,7 +69,7 @@ rm -rf /Applications/ClaudeGuard.app && cp -R ./ClaudeGuard.app /Applications/
 
 ## 首次配置说明 (`config.json`)
 
-首次启动会自动生成配置文件：`~/Library/Application Support/ClaudeGuard/config.json`。默认模板使用 RFC 5737 示例出口 IP（`203.0.113.10` 与 `198.51.100.20`），**请在首次运行后点击 Popover 底部「编辑预设配置」将 `expectedExitIp` 修改为你自己的静态住宅出口 IP**：
+首次启动会自动生成配置文件：`~/Library/Application Support/ClaudeGuard/config.json`（完全向后兼容 v1.0.0 配置文件，自动补全 v2.0 新增字段）。默认模板使用 RFC 5737 示例出口 IP（`203.0.113.10` 与 `198.51.100.20`），**请在首次运行后点击 Popover 底部「编辑预设配置」将 `expectedExitIp` 修改为你自己的静态住宅出口 IP**：
 
 ```json
 {
@@ -87,7 +104,15 @@ rm -rf /Applications/ClaudeGuard.app && cp -R ./ClaudeGuard.app /Applications/
   "guardRogueLaunch": true,
   "fastProbeIntervalSec": 2,
   "socketAuditIntervalSec": 3,
-  "exitIpVerifyIntervalSec": 25
+  "exitIpVerifyIntervalSec": 25,
+  "useLocalSentinelProxy": true,
+  "blockOnIpv6Leak": true,
+  "freezeDesktopOnSleep": true,
+  "auditDerivedChildProcesses": true,
+  "killClaudeOnChildLeak": false,
+  "allowedLocalIpcPorts": [],
+  "clashControllerUrl": "",
+  "clashControllerSecret": ""
 }
 ```
 
@@ -103,16 +128,16 @@ swift test --disable-xctest --enable-swift-testing \
   -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing/libTestingMacros.dylib
 ```
 
-### 2. 验证 Claude Desktop 启动参数与本地策略
-点击 **「安全启动 Claude Desktop」** 进入 **`安全 · 守护中`** 后，可在终端检查进程参数：
+### 2. 验证 Claude Desktop 启动参数与内置哨兵代理
+点击 **「安全启动 Claude Desktop」** 进入 **`安全 · 守护中`** 后，Popover 底部会显示当前绑定的本地哨兵端口（如 `:51234`），也可在终端检查进程参数：
 ```bash
 ps -ww -axo pid,command | grep "/Applications/Claude.app/Contents/MacOS/Claude" | grep -v grep
 ```
-应能看到 `--proxy-server=socks5://127.0.0.1:<port>`、`--proxy-bypass-list=127.0.0.1;[::1];localhost` 与 `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`。
+应能看到 `--proxy-server=http://127.0.0.1:<sentinelPort>`（关闭哨兵模式时为 `socks5://127.0.0.1:<proxyPort>`）、`--proxy-bypass-list=127.0.0.1;[::1];localhost` 与 `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`。
 
 ### 3. 模拟断代理触发秒级熔断测试
 1. 在 **`安全 · 守护中`** 状态下，停用 Clash Verge 中对应端口监听。
-2. 2 秒内 ClaudeGuard 会触发紧急熔断：`SIGKILL` 强杀 `/Applications/Claude.app/` 全部进程，菜单栏变为红灯 **`熔断`**，弹出系统通知并写入 `~/Library/Application Support/ClaudeGuard/events.log`。
+2. 2 秒内 ClaudeGuard 会立即触发紧急熔断：0ms 断开哨兵代理全部 TCP 连接，随后 `SIGKILL` 强杀 `/Applications/Claude.app/` 全部进程，菜单栏变为红灯 **`熔断`**，弹出系统通知并写入 `~/Library/Application Support/ClaudeGuard/events.log`。
 3. 恢复端口后，点击 Popover 中的 **「重新体检」** 解锁。
 
 ### 4. 核查后台常驻内存与空闲 CPU 占用
@@ -121,7 +146,7 @@ PGID=$(pgrep -x ClaudeGuard)
 ps -o pid,rss,%cpu,comm -p "$PGID"
 footprint "$PGID" | head -n 10
 ```
-- `footprint` 显示进程真实独立物理内存（与「活动监视器 -> 内存」口径一致，后台空闲约 13 MB，远低于 35 MB 红线）；
+- `footprint` 显示进程真实独立物理内存（与「活动监视器 -> 内存」口径一致，后台空闲远低于 35 MB 红线）；
 - `ps -o rss`（单位 KB）会将系统共用的只读 `dyld shared cache` 计入其中；
 - 未运行 Claude Desktop 时空闲 `%cpu` 接近 `0.0%`。
 

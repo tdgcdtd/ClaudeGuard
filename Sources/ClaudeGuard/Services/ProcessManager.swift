@@ -5,6 +5,7 @@ import Darwin
 struct ClaudeProcessInfo: Equatable, Sendable {
     var pid: pid_t
     var ppid: pid_t
+    var startTimeSec: Int64
     var executablePath: String
     var arguments: [String]
     var commandLine: String
@@ -12,10 +13,19 @@ struct ClaudeProcessInfo: Equatable, Sendable {
     var isMainProcess: Bool
 }
 
+struct DerivedChildProcessInfo: Equatable, Sendable {
+    var pid: pid_t
+    var ppid: pid_t
+    var startTimeSec: Int64
+    var executablePath: String
+    var matchedBySessionStamp: Bool
+}
+
 enum ProcessManager {
     static let claudeBundleId = "com.anthropic.claudefordesktop"
     static let claudeGuardBundleId = "com.claudeguard.app"
     static let donutBundleId = "com.donutbrowser"
+    static let sessionEnvKey = "CLAUDEGUARD_SESSION"
 
     // MARK: - 纯逻辑（供单元测试直接验证防误杀边界）
 
@@ -33,11 +43,29 @@ enum ProcessManager {
         return trimmed + "/"
     }
 
+    static func normalizedAppPrefixes(_ appPath: String) -> [String] {
+        guard let rawPrefix = normalizedAppPrefix(appPath) else { return [] }
+        var prefixes: [String] = [rawPrefix]
+        let resolvedPath = URL(fileURLWithPath: String(rawPrefix.dropLast())).resolvingSymlinksInPath().path
+        if let resolvedPrefix = normalizedAppPrefix(resolvedPath), !prefixes.contains(resolvedPrefix) {
+            prefixes.append(resolvedPrefix)
+        }
+        return prefixes
+    }
+
+    static func extractAppBundlePrefix(from executablePath: String) -> String? {
+        guard let range = executablePath.range(of: ".app/Contents/") else { return nil }
+        let appEnd = executablePath.index(range.lowerBound, offsetBy: 4)
+        let bundleRoot = String(executablePath[..<appEnd])
+        return normalizedAppPrefix(bundleRoot)
+    }
+
     static func isTargetClaudeProcess(
         pid: pid_t,
         executablePath: String,
         bundleIdentifier: String?,
         claudeAppPath: String = "/Applications/Claude.app",
+        extraAppPrefixes: [String] = [],
         selfPid: pid_t = ProcessInfo.processInfo.processIdentifier
     ) -> Bool {
         guard pid > 1, pid != selfPid else { return false }
@@ -52,8 +80,13 @@ enum ProcessManager {
         if bundleIdentifier == claudeBundleId {
             return true
         }
-        if let prefix = normalizedAppPrefix(claudeAppPath), executablePath.hasPrefix(prefix) {
+        if let bid = bundleIdentifier, bid.hasPrefix("\(claudeBundleId).helper") {
             return true
+        }
+        for prefix in normalizedAppPrefixes(claudeAppPath) + extraAppPrefixes {
+            if executablePath.hasPrefix(prefix) {
+                return true
+            }
         }
         return false
     }
@@ -63,7 +96,7 @@ enum ProcessManager {
         bundleIdentifier: String?,
         claudeAppPath: String = "/Applications/Claude.app"
     ) -> Bool {
-        if let prefix = normalizedAppPrefix(claudeAppPath) {
+        for prefix in normalizedAppPrefixes(claudeAppPath) {
             if executablePath == "\(prefix)Contents/MacOS/Claude" {
                 return true
             }
@@ -74,26 +107,63 @@ enum ProcessManager {
         return false
     }
 
+    /// 严格代理参数校验（防 Chromium 尾部覆盖参数与 --no-proxy-server 绕过）
     static func hasExpectedProxyArgument(
         commandLine: String,
         arguments: [String],
         proxyHost: String,
-        proxyPort: Int
+        proxyPort: Int,
+        allowHttpScheme: Bool = false
     ) -> Bool {
-        let expectedFlag = "--proxy-server=socks5://\(proxyHost):\(proxyPort)"
+        let tokens: [String]
         if !arguments.isEmpty {
-            return arguments.contains(expectedFlag)
+            tokens = arguments
+        } else {
+            tokens = commandLine.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         }
-        let tokens = commandLine.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        return tokens.contains(expectedFlag)
+        guard !tokens.isEmpty else { return false }
+
+        // 禁止出现绕过开关
+        for token in tokens {
+            let lower = token.lowercased()
+            if lower == "--no-proxy-server" || lower == "--proxy-bypass-list=*" || lower == "--proxy-bypass-list=<local>;*" {
+                return false
+            }
+        }
+
+        // Chromium 采用最后一个 --proxy-server= 参数，必须精确校验最后一个
+        var lastProxyFlag: String?
+        for idx in 0..<tokens.count {
+            let tok = tokens[idx]
+            if tok.hasPrefix("--proxy-server=") {
+                lastProxyFlag = tok
+            } else if tok == "--proxy-server", idx + 1 < tokens.count {
+                lastProxyFlag = "--proxy-server=\(tokens[idx + 1])"
+            }
+        }
+
+        guard let effectiveFlag = lastProxyFlag else { return false }
+        let expectedSocks = "--proxy-server=socks5://\(proxyHost):\(proxyPort)"
+        if effectiveFlag == expectedSocks {
+            return true
+        }
+        if allowHttpScheme && effectiveFlag == "--proxy-server=http://\(proxyHost):\(proxyPort)" {
+            return true
+        }
+        return false
     }
 
     static func parseKernProcArgs2(_ data: Data) -> [String] {
-        guard data.count >= MemoryLayout<Int32>.size else { return [] }
+        parseKernProcArgs2WithEnv(data).arguments
+    }
+
+    /// 解析 Darwin KERN_PROCARGS2 缓冲区，同时提取完整 argv 与 envp（同 UID 非 root 完全可读）
+    static func parseKernProcArgs2WithEnv(_ data: Data) -> (arguments: [String], environment: [String: String]) {
+        guard data.count >= MemoryLayout<Int32>.size else { return ([], [:]) }
         let argc: Int32 = data.withUnsafeBytes { raw in
             raw.loadUnaligned(as: Int32.self)
         }
-        guard argc > 0 && argc < 4096 else { return [] }
+        guard argc > 0 && argc < 4096 else { return ([], [:]) }
 
         var index = MemoryLayout<Int32>.size
         let bytes = [UInt8](data)
@@ -116,18 +186,53 @@ enum ProcessManager {
             }
             if index > start {
                 let slice = bytes[start..<index]
-                if let str = String(bytes: slice, encoding: .utf8) {
-                    args.append(str)
-                }
+                args.append(String(decoding: slice, as: UTF8.self))
             } else {
                 args.append("")
             }
             index += 1
         }
-        return args
+
+        // argv 结束后可能存在对齐 \0，随后是连续 NUL 分隔的 envp (KEY=VALUE)
+        while index < bytes.count && bytes[index] == 0 {
+            index += 1
+        }
+
+        var env: [String: String] = [:]
+        while index < bytes.count {
+            let start = index
+            while index < bytes.count && bytes[index] != 0 {
+                index += 1
+            }
+            if index == start {
+                break
+            }
+            let entry = String(decoding: bytes[start..<index], as: UTF8.self)
+            if let eq = entry.firstIndex(of: "=") {
+                let key = String(entry[..<eq])
+                let val = String(entry[entry.index(after: eq)...])
+                if !key.isEmpty {
+                    env[key] = val
+                }
+            }
+            index += 1
+        }
+
+        return (args, env)
     }
 
-    // MARK: - 系统进程枚举与强杀操作
+    // MARK: - 主线程安全快照 & Darwin libproc 系统级进程枚举
+
+    @MainActor
+    static func snapshotRunningBundleIds() -> [pid_t: String] {
+        var map: [pid_t: String] = [:]
+        for app in NSWorkspace.shared.runningApplications {
+            if let bid = app.bundleIdentifier {
+                map[app.processIdentifier] = bid
+            }
+        }
+        return map
+    }
 
     static func allProcessIds() -> [pid_t] {
         let estimated = proc_listallpids(nil, 0)
@@ -149,34 +254,51 @@ enum ProcessManager {
         return String(cString: buffer)
     }
 
-    static func parentPid(for pid: pid_t) -> pid_t {
+    struct BsdProcessMeta: Sendable {
+        var ppid: pid_t
+        var uid: uid_t
+        var startTimeSec: Int64
+    }
+
+    static func bsdMeta(for pid: pid_t) -> BsdProcessMeta? {
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
         let result = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
-        if result == size {
-            return pid_t(info.pbi_ppid)
-        }
-        return 0
+        guard result == size else { return nil }
+        return BsdProcessMeta(
+            ppid: pid_t(info.pbi_ppid),
+            uid: info.pbi_uid,
+            startTimeSec: Int64(info.pbi_start_tvsec)
+        )
     }
 
-    static func arguments(for pid: pid_t) -> [String] {
+    static func parentPid(for pid: pid_t) -> pid_t {
+        bsdMeta(for: pid)?.ppid ?? 0
+    }
+
+    static func procArgsAndEnv(for pid: pid_t) -> (arguments: [String], environment: [String: String])? {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size: size_t = 0
-        var kernelArgs: [String] = []
-        if sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) == 0, size > 0 {
-            var data = Data(count: size)
-            let status = data.withUnsafeMutableBytes { ptr -> Int32 in
-                sysctl(&mib, UInt32(mib.count), ptr.baseAddress, &size, nil, 0)
-            }
-            if status == 0 {
-                kernelArgs = parseKernProcArgs2(data.prefix(size))
-                if kernelArgs.contains(where: { $0.hasPrefix("--") }) {
-                    return kernelArgs
-                }
-            }
+        guard sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) == 0, size > 0 else {
+            return nil
         }
-        let psArgs = fallbackPsCommandLine(for: pid)
-        return psArgs.isEmpty ? kernelArgs : psArgs
+        var data = Data(count: size)
+        let status = data.withUnsafeMutableBytes { ptr -> Int32 in
+            sysctl(&mib, UInt32(mib.count), ptr.baseAddress, &size, nil, 0)
+        }
+        guard status == 0 else { return nil }
+        return parseKernProcArgs2WithEnv(data.prefix(size))
+    }
+
+    static func arguments(for pid: pid_t, allowPsFallback: Bool = true) -> [String] {
+        if let parsed = procArgsAndEnv(for: pid), !parsed.arguments.isEmpty {
+            if parsed.arguments.contains(where: { $0.hasPrefix("--") }) || !allowPsFallback {
+                return parsed.arguments
+            }
+            let psArgs = fallbackPsCommandLine(for: pid)
+            return psArgs.isEmpty ? parsed.arguments : psArgs
+        }
+        return allowPsFallback ? fallbackPsCommandLine(for: pid) : []
     }
 
     private static func fallbackPsCommandLine(for pid: pid_t) -> [String] {
@@ -202,52 +324,158 @@ enum ProcessManager {
         }
     }
 
-    private static func runningBundleIdsByPid() -> [pid_t: String] {
-        var map: [pid_t: String] = [:]
-        for app in NSWorkspace.shared.runningApplications {
-            if let bid = app.bundleIdentifier {
-                map[app.processIdentifier] = bid
+    /// 枚举 Ring 1 核心目标 Claude Desktop 进程（主进程 + 全部 Helper，支持符号链接与动态推导根路径）
+    static func findClaudeProcesses(
+        claudeAppPath: String = "/Applications/Claude.app",
+        bundleMap: [pid_t: String]? = nil,
+        includeHelperArguments: Bool = false
+    ) -> [ClaudeProcessInfo] {
+        let pids = allProcessIds()
+        let resolvedBundleMap: [pid_t: String]
+        if let bundleMap {
+            resolvedBundleMap = bundleMap
+        } else if Thread.isMainThread {
+            resolvedBundleMap = MainActor.assumeIsolated { snapshotRunningBundleIds() }
+        } else {
+            resolvedBundleMap = [:]
+        }
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+
+        // 第一轮：收集可执行路径，若某主进程通过 bundleId 匹配，动态推导其真实 .app/ 前缀（解决非标准路径/符号链接漏掉 Helper）
+        var pathCache: [pid_t: String] = [:]
+        pathCache.reserveCapacity(pids.count)
+        var dynamicPrefixes: [String] = []
+
+        for pid in pids {
+            guard pid > 1, pid != selfPid else { continue }
+            let path = executablePath(for: pid) ?? ""
+            pathCache[pid] = path
+            if resolvedBundleMap[pid] == claudeBundleId,
+               let rootPrefix = extractAppBundlePrefix(from: path),
+               !dynamicPrefixes.contains(rootPrefix) {
+                dynamicPrefixes.append(rootPrefix)
             }
         }
-        return map
-    }
-
-    static func findClaudeProcesses(claudeAppPath: String = "/Applications/Claude.app") -> [ClaudeProcessInfo] {
-        let pids = allProcessIds()
-        let bundleMap = runningBundleIdsByPid()
-        let selfPid = ProcessInfo.processInfo.processIdentifier
 
         var results: [ClaudeProcessInfo] = []
         for pid in pids {
-            let path = executablePath(for: pid) ?? ""
-            let bundleId = bundleMap[pid]
+            guard pid > 1, pid != selfPid else { continue }
+            let path = pathCache[pid] ?? ""
+            let bundleId = resolvedBundleMap[pid]
             guard isTargetClaudeProcess(
                 pid: pid,
                 executablePath: path,
                 bundleIdentifier: bundleId,
                 claudeAppPath: claudeAppPath,
+                extraAppPrefixes: dynamicPrefixes,
                 selfPid: selfPid
             ) else {
                 continue
             }
 
-            let args = arguments(for: pid)
-            let cmd = args.joined(separator: " ")
-            let ppid = parentPid(for: pid)
+            let meta = bsdMeta(for: pid)
             let isMain = isMainClaudeExecutable(
                 executablePath: path,
                 bundleIdentifier: bundleId,
                 claudeAppPath: claudeAppPath
-            )
+            ) || (bundleId == claudeBundleId && !path.contains("/Frameworks/"))
+
+            // 仅主进程默认读取命令行参数，避免每 3 秒对所有 Helper 无谓调用 ps
+            let args: [String]
+            if isMain || includeHelperArguments {
+                args = arguments(for: pid, allowPsFallback: !Thread.isMainThread)
+            } else {
+                args = []
+            }
+            let cmd = args.joined(separator: " ")
+
             results.append(
                 ClaudeProcessInfo(
                     pid: pid,
-                    ppid: ppid,
+                    ppid: meta?.ppid ?? 0,
+                    startTimeSec: meta?.startTimeSec ?? 0,
                     executablePath: path,
                     arguments: args,
                     commandLine: cmd,
                     bundleIdentifier: bundleId,
                     isMainProcess: isMain
+                )
+            )
+        }
+        return results
+    }
+
+    /// 枚举 Ring 2 派生子进程（MCP Server / Cowork / 工具进程）：
+    /// 结合 (1) PPID 进程树 + 启动时间戳校验 与 (2) KERN_PROCARGS2 CLAUDEGUARD_SESSION 环境变量印记（防 double-fork 孤儿逃逸）
+    static func findDerivedChildProcesses(
+        ring1Processes: [ClaudeProcessInfo],
+        sessionNonce: String?
+    ) -> [DerivedChildProcessInfo] {
+        guard !ring1Processes.isEmpty else { return [] }
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        let currentUid = getuid()
+        let ring1Pids = Set(ring1Processes.map(\.pid))
+        let minStartSec = ring1Processes.map(\.startTimeSec).filter { $0 > 0 }.min() ?? 0
+
+        let allPids = allProcessIds()
+        var metaByPid: [pid_t: BsdProcessMeta] = [:]
+        metaByPid.reserveCapacity(allPids.count)
+        var childrenByParent: [pid_t: [pid_t]] = [:]
+
+        for pid in allPids {
+            guard pid > 1, pid != selfPid else { continue }
+            guard let meta = bsdMeta(for: pid), meta.uid == currentUid else { continue }
+            metaByPid[pid] = meta
+            childrenByParent[meta.ppid, default: []].append(pid)
+        }
+
+        // 1. BFS 追溯所有直系与递归子孙进程（校验 child.startTimeSec >= parent.startTimeSec 防 PID 复用）
+        var descendantPids: Set<pid_t> = []
+        var queue: [(pid: pid_t, startSec: Int64)] = ring1Processes.map { ($0.pid, $0.startTimeSec) }
+        var head = 0
+        while head < queue.count {
+            let current = queue[head]
+            head += 1
+            for childPid in childrenByParent[current.pid] ?? [] {
+                guard !ring1Pids.contains(childPid), !descendantPids.contains(childPid) else { continue }
+                guard let childMeta = metaByPid[childPid] else { continue }
+                if current.startSec == 0 || childMeta.startTimeSec == 0 || childMeta.startTimeSec >= current.startSec - 1 {
+                    descendantPids.insert(childPid)
+                    queue.append((childPid, childMeta.startTimeSec))
+                }
+            }
+        }
+
+        // 2. 扫描同 UID 且启动时间 >= Claude 启动时间的候选进程，检测 KERN_PROCARGS2 里的 CLAUDEGUARD_SESSION 印记
+        var stampedPids: Set<pid_t> = []
+        if let nonce = sessionNonce, !nonce.isEmpty {
+            for (pid, meta) in metaByPid {
+                guard !ring1Pids.contains(pid) else { continue }
+                if minStartSec > 0 && meta.startTimeSec > 0 && meta.startTimeSec < minStartSec - 2 {
+                    continue
+                }
+                if let env = procArgsAndEnv(for: pid)?.environment, env[sessionEnvKey] == nonce {
+                    stampedPids.insert(pid)
+                }
+            }
+        }
+
+        let merged = descendantPids.union(stampedPids)
+        var results: [DerivedChildProcessInfo] = []
+        results.reserveCapacity(merged.count)
+        for pid in merged.sorted() {
+            let path = executablePath(for: pid) ?? ""
+            if path.hasSuffix("/ClaudeGuard") || path.contains("/ClaudeGuard.app/") {
+                continue
+            }
+            let meta = metaByPid[pid]
+            results.append(
+                DerivedChildProcessInfo(
+                    pid: pid,
+                    ppid: meta?.ppid ?? 0,
+                    startTimeSec: meta?.startTimeSec ?? 0,
+                    executablePath: path,
+                    matchedBySessionStamp: stampedPids.contains(pid)
                 )
             )
         }
@@ -262,18 +490,25 @@ enum ProcessManager {
         return errno == EPERM
     }
 
-    /// 熔断秒杀：立即对所有受控 Claude 进程（含 Helper 子进程）发送 SIGKILL，确保毫秒级断网
+    /// 熔断秒杀：先原子 SIGSTOP 全部受控进程阻止主进程继续派生新 Helper，再先主后子 SIGKILL
     @discardableResult
-    static func killAllClaudeImmediately(claudeAppPath: String = "/Applications/Claude.app") -> [pid_t] {
+    static func killAllClaudeImmediately(
+        claudeAppPath: String = "/Applications/Claude.app",
+        bundleMap: [pid_t: String]? = nil
+    ) -> [pid_t] {
         var killed: Set<pid_t> = []
-        let firstPass = findClaudeProcesses(claudeAppPath: claudeAppPath)
+        let firstPass = findClaudeProcesses(claudeAppPath: claudeAppPath, bundleMap: bundleMap)
         for proc in firstPass {
+            _ = Darwin.kill(proc.pid, SIGSTOP)
+        }
+        let sortedFirst = firstPass.sorted { ($0.isMainProcess ? 0 : 1) < ($1.isMainProcess ? 0 : 1) }
+        for proc in sortedFirst {
             _ = Darwin.kill(proc.pid, SIGKILL)
             killed.insert(proc.pid)
         }
         if !firstPass.isEmpty {
             usleep(40_000)
-            let secondPass = findClaudeProcesses(claudeAppPath: claudeAppPath)
+            let secondPass = findClaudeProcesses(claudeAppPath: claudeAppPath, bundleMap: bundleMap)
             for proc in secondPass {
                 _ = Darwin.kill(proc.pid, SIGKILL)
                 killed.insert(proc.pid)
@@ -282,12 +517,66 @@ enum ProcessManager {
         return Array(killed).sorted()
     }
 
-    /// 合盖休眠 / 清理残留：先发 SIGTERM，最多等待 300ms，未退出则 SIGKILL
+    /// 精准强杀单个逃逸的 Ring 2 派生子进程（校验启动时间戳与非自杀防线，防 PID 复用误杀）
+    @discardableResult
+    static func killDerivedChildSafely(_ child: DerivedChildProcessInfo) -> Bool {
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        guard child.pid > 1, child.pid != selfPid else { return false }
+        if let meta = bsdMeta(for: child.pid), child.startTimeSec > 0, meta.startTimeSec != child.startTimeSec {
+            return false
+        }
+        let currentPath = executablePath(for: child.pid) ?? ""
+        if currentPath.hasSuffix("/ClaudeGuard") || currentPath.contains("/ClaudeGuard.app/") {
+            return false
+        }
+        return Darwin.kill(child.pid, SIGKILL) == 0
+    }
+
+    /// 休眠保活冻结闸门：对所有 Ring 1 Claude 进程发 SIGSTOP（0ms 冻结，100% 保留窗口与草稿，杜绝唤醒抖动发包）
+    @discardableResult
+    static func freezeClaudeProcesses(
+        claudeAppPath: String = "/Applications/Claude.app",
+        bundleMap: [pid_t: String]? = nil
+    ) -> [pid_t] {
+        let procs = findClaudeProcesses(claudeAppPath: claudeAppPath, bundleMap: bundleMap)
+        var frozen: [pid_t] = []
+        for proc in procs {
+            if Darwin.kill(proc.pid, SIGSTOP) == 0 {
+                frozen.append(proc.pid)
+            }
+        }
+        return frozen.sorted()
+    }
+
+    /// 唤醒复检通过后解冻（复核进程仍属于 Claude 才发 SIGCONT）
+    @discardableResult
+    static func unfreezeClaudeProcesses(
+        _ pids: [pid_t],
+        claudeAppPath: String = "/Applications/Claude.app"
+    ) -> [pid_t] {
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        var resumed: [pid_t] = []
+        for pid in pids where pid > 1 && pid != selfPid {
+            let path = executablePath(for: pid) ?? ""
+            guard isTargetClaudeProcess(pid: pid, executablePath: path, bundleIdentifier: nil, claudeAppPath: claudeAppPath, selfPid: selfPid) else {
+                continue
+            }
+            if Darwin.kill(pid, SIGCONT) == 0 {
+                resumed.append(pid)
+            }
+        }
+        return resumed
+    }
+
+    /// 清理残留或休眠切断：对残留进程先 SIGTERM 最多等 graceMs，超时 SIGKILL（graceMs == 0 时直接 SIGKILL）
     @discardableResult
     static func terminateClaudeGracefullyThenKill(
         claudeAppPath: String = "/Applications/Claude.app",
         graceMs: Int = 300
     ) -> [pid_t] {
+        if graceMs <= 0 {
+            return killAllClaudeImmediately(claudeAppPath: claudeAppPath)
+        }
         let initial = findClaudeProcesses(claudeAppPath: claudeAppPath)
         guard !initial.isEmpty else { return [] }
 
@@ -297,7 +586,7 @@ enum ProcessManager {
             affected.insert(proc.pid)
         }
 
-        let deadline = Date().addingTimeInterval(Double(max(0, graceMs)) / 1000.0)
+        let deadline = Date().addingTimeInterval(Double(graceMs) / 1000.0)
         while Date() < deadline {
             let remaining = findClaudeProcesses(claudeAppPath: claudeAppPath)
             if remaining.isEmpty {
@@ -314,17 +603,21 @@ enum ProcessManager {
         return Array(affected).sorted()
     }
 
-    /// 合盖休眠时可选优雅关闭 Donut Browser
+    /// 合盖休眠时可选关闭 Donut Browser（强杀前复核可执行路径防 PID 复用误杀）
     @discardableResult
     static func terminateDonutOnSleep(graceMs: Int = 300) -> [pid_t] {
         let selfPid = ProcessInfo.processInfo.processIdentifier
-        let bundleMap = runningBundleIdsByPid()
+        let bundleMap: [pid_t: String] = Thread.isMainThread
+            ? MainActor.assumeIsolated { snapshotRunningBundleIds() }
+            : [:]
         var targetPids: [pid_t] = []
 
-        for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier == donutBundleId {
-            if app.processIdentifier != selfPid {
-                _ = app.terminate()
-                targetPids.append(app.processIdentifier)
+        if Thread.isMainThread {
+            for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier == donutBundleId {
+                if app.processIdentifier != selfPid {
+                    _ = app.terminate()
+                    targetPids.append(app.processIdentifier)
+                }
             }
         }
 
@@ -350,7 +643,10 @@ enum ProcessManager {
         }
 
         for pid in targetPids where isPidAlive(pid) {
-            _ = Darwin.kill(pid, SIGKILL)
+            let currentPath = executablePath(for: pid) ?? ""
+            if currentPath.hasPrefix("/Applications/Donut.app/") {
+                _ = Darwin.kill(pid, SIGKILL)
+            }
         }
         return targetPids
     }

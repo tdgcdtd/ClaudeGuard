@@ -8,6 +8,7 @@ enum EventLevel: String, Sendable {
     case killSwitch = "KILL-SWITCH"
     case sleepGuard = "SLEEP-GUARD"
     case launch = "LAUNCH"
+    case sentinel = "SENTINEL"
 }
 
 final class EventLogger: @unchecked Sendable {
@@ -64,10 +65,11 @@ final class EventLogger: @unchecked Sendable {
 
     func readRecentLogs(maxCharacters: Int = 20_000) -> String {
         queue.sync {
-            guard let data = try? Data(contentsOf: logFileURL),
-                  let text = String(data: data, encoding: .utf8) else {
+            guard let data = try? Data(contentsOf: logFileURL), !data.isEmpty else {
                 return "暂无安全事件记录。"
             }
+            // 使用宽松 UTF-8 解码，绝不因单字节损坏返回空界面
+            let text = String(decoding: data, as: UTF8.self)
             if text.isEmpty {
                 return "暂无安全事件记录。"
             }
@@ -85,6 +87,24 @@ final class EventLogger: @unchecked Sendable {
         }
     }
 
+    static func utf8SafeTailSlice(_ data: Data, keepBytes: Int) -> Data {
+        guard data.count > keepBytes else { return data }
+        let startOffset = data.count - keepBytes
+        var slice = data.subdata(in: startOffset..<data.count)
+        if let newlineIndex = slice.firstIndex(of: 0x0A), newlineIndex + 1 < slice.count {
+            return slice.subdata(in: (newlineIndex + 1)..<slice.count)
+        }
+        // 无换行符时跳过 UTF-8 续字节 (10xxxxxx)，防止截断多字节中文字符
+        var idx = 0
+        while idx < slice.count && (slice[idx] & 0xC0) == 0x80 {
+            idx += 1
+        }
+        if idx > 0 && idx < slice.count {
+            slice = slice.subdata(in: idx..<slice.count)
+        }
+        return slice
+    }
+
     private func trimIfNeededLocked() {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: logFileURL.path),
               let fileSize = attrs[.size] as? NSNumber,
@@ -94,12 +114,8 @@ final class EventLogger: @unchecked Sendable {
             return
         }
 
-        let startOffset = data.count - keepBytes
-        var slice = data.subdata(in: startOffset..<data.count)
-        if let newlineIndex = slice.firstIndex(of: 0x0A), newlineIndex + 1 < slice.count {
-            slice = slice.subdata(in: (newlineIndex + 1)..<slice.count)
-        }
-        try? slice.write(to: logFileURL, options: [.atomic])
+        let trimmed = Self.utf8SafeTailSlice(data, keepBytes: keepBytes)
+        try? trimmed.write(to: logFileURL, options: [.atomic])
     }
 
     private var canUseUserNotifications: Bool {
@@ -111,7 +127,7 @@ final class EventLogger: @unchecked Sendable {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 
-    func sendNotification(title: String, body: String) {
+    func sendNotification(title: String, body: String, playSound: Bool = true) {
         guard canUseUserNotifications else { return }
         let center = UNUserNotificationCenter.current()
         center.getNotificationSettings { settings in
@@ -119,7 +135,9 @@ final class EventLogger: @unchecked Sendable {
                 let content = UNMutableNotificationContent()
                 content.title = title
                 content.body = body
-                content.sound = .defaultCritical
+                if playSound {
+                    content.sound = .default
+                }
                 let request = UNNotificationRequest(
                     identifier: "claudeguard-\(UUID().uuidString)",
                     content: content,
@@ -147,6 +165,6 @@ final class EventLogger: @unchecked Sendable {
             }
         }
         let body = detail.isEmpty ? reason : "\(reason)（\(detail)）"
-        sendNotification(title: "⛔ ClaudeGuard 紧急熔断", body: body)
+        sendNotification(title: "⛔ ClaudeGuard 紧急熔断", body: body, playSound: true)
     }
 }

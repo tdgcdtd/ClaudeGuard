@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Darwin
 
 struct SocketEndpoint: Equatable, Sendable {
@@ -25,6 +26,12 @@ struct SocketConnectionRecord: Equatable, Sendable {
     }
 }
 
+struct SocketAuditOutcome: Equatable, Sendable {
+    var leaks: [SocketConnectionRecord]
+    var auditFailedPids: [pid_t]
+    var totalSocketsInspected: Int
+}
+
 enum SocketAuditor {
     // MARK: - 纯解析与泄露判定（供单元测试直接验证）
 
@@ -48,7 +55,6 @@ enum SocketAuditor {
         if host == "127.0.0.1" {
             return true
         }
-        // 支持 127.0.0.0/8 回环段
         let ipv4Candidate = host.hasPrefix("::ffff:") ? String(host.dropFirst("::ffff:".count)) : host
         let octets = ipv4Candidate.split(separator: ".")
         if octets.count == 4,
@@ -64,25 +70,33 @@ enum SocketAuditor {
         return host.isEmpty || host == "*" || host == "0.0.0.0" || host == "::" || host == "0:0:0:0:0:0:0:0"
     }
 
-    static func isExternalLeak(_ record: SocketConnectionRecord) -> Bool {
+    /// 严格外网/越权端口泄露判定：
+    /// 1. 远端非回环 -> 零容忍泄露
+    /// 2. 远端为回环但传入了 allowedLoopbackPorts -> 仅允许目标代理端口/哨兵端口及进程自有监听 IPC 端口（封堵串流到 Clash 默认 7897 或另一地区端口）
+    static func isExternalLeak(
+        _ record: SocketConnectionRecord,
+        allowedLoopbackPorts: Set<Int>? = nil
+    ) -> Bool {
         let upperState = record.state.uppercased()
-        if upperState == "LISTEN" && record.remoteHost == nil {
+        if upperState == "LISTEN" {
             return false
         }
         guard let remote = record.remoteHost, !isWildcardOrUnspecifiedHost(remote) else {
             return false
         }
-        if upperState == "LISTEN" {
-            return false
+        if !isLoopbackHost(remote) {
+            return true
         }
-        return !isLoopbackHost(remote)
+        if let allowedPorts = allowedLoopbackPorts, let rport = record.remotePort, rport > 0 {
+            return !allowedPorts.contains(rport)
+        }
+        return false
     }
 
     static func parseEndpoint(_ token: String) -> SocketEndpoint? {
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
-        // 带方括号 IPv6: [::1]:17892 或 [2606:4700::1]:443
         if trimmed.hasPrefix("["), let closeBracket = trimmed.firstIndex(of: "]") {
             let host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeBracket])
             let afterBracket = trimmed[trimmed.index(after: closeBracket)...]
@@ -95,7 +109,6 @@ enum SocketAuditor {
             return SocketEndpoint(host: host, port: 0)
         }
 
-        // 普通 IPv4 / 通配 / 主机名: 127.0.0.1:17892 或 *:*
         if let lastColon = trimmed.lastIndex(of: ":") {
             let host = String(trimmed[..<lastColon])
             let portStr = String(trimmed[trimmed.index(after: lastColon)...])
@@ -162,7 +175,6 @@ enum SocketAuditor {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty, !line.hasPrefix("COMMAND") else { continue }
 
-            // lsof -nP -iTCP -iUDP 典型列：COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME [(STATE)]
             let tokens = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
             guard tokens.count >= 9, let pid = pid_t(tokens[1]) else { continue }
 
@@ -178,11 +190,23 @@ enum SocketAuditor {
         return results
     }
 
-    // MARK: - 实时进程 Socket 审计（libproc 原生为主，lsof 回退）
+    // MARK: - 实时进程 Socket 审计（修复 libproc 返回 0 报错处理 + 自动扩容 + lsof 回退 + 严格端口白名单）
 
-    static func auditProcesses(pids: [pid_t]) -> [SocketConnectionRecord] {
+    static func auditProcesses(
+        pids: [pid_t],
+        allowedLoopbackPorts: Set<Int>? = nil
+    ) -> [SocketConnectionRecord] {
+        auditProcessesWithStatus(pids: pids, allowedLoopbackPorts: allowedLoopbackPorts).leaks
+    }
+
+    static func auditProcessesWithStatus(
+        pids: [pid_t],
+        allowedLoopbackPorts: Set<Int>? = nil
+    ) -> SocketAuditOutcome {
         let validPids = pids.filter { $0 > 1 }
-        guard !validPids.isEmpty else { return [] }
+        guard !validPids.isEmpty else {
+            return SocketAuditOutcome(leaks: [], auditFailedPids: [], totalSocketsInspected: 0)
+        }
 
         var allRecords: [SocketConnectionRecord] = []
         var fallbackPids: [pid_t] = []
@@ -195,29 +219,70 @@ enum SocketAuditor {
             }
         }
 
+        var failedPids: [pid_t] = []
         if !fallbackPids.isEmpty {
-            allRecords.append(contentsOf: readSocketsViaLsof(pids: fallbackPids))
+            if let lsofRecords = readSocketsViaLsof(pids: fallbackPids) {
+                allRecords.append(contentsOf: lsofRecords)
+            } else {
+                failedPids = fallbackPids.filter { ProcessManager.isPidAlive($0) }
+            }
         }
 
-        return allRecords.filter(isExternalLeak)
+        // 将被审计进程自身建立的回环 LISTEN 端口自动加入 IPC 白名单，避免误杀进程内部通信，同时拦截 Clash 默认端口/其他地区端口
+        var effectiveAllowedPorts = allowedLoopbackPorts
+        if effectiveAllowedPorts != nil {
+            for rec in allRecords where rec.state.uppercased() == "LISTEN" && rec.localPort > 0 {
+                if isLoopbackHost(rec.localHost) || isWildcardOrUnspecifiedHost(rec.localHost) {
+                    effectiveAllowedPorts?.insert(rec.localPort)
+                }
+            }
+        }
+
+        let leaks = allRecords.filter { isExternalLeak($0, allowedLoopbackPorts: effectiveAllowedPorts) }
+        return SocketAuditOutcome(
+            leaks: leaks,
+            auditFailedPids: failedPids,
+            totalSocketsInspected: allRecords.count
+        )
     }
 
+    /// 修复：Darwin proc_pidinfo 失败时返回 0 并设置 errno（从不返回 -1），需依据 errno 触发 lsof 回退；缓冲区满时自动扩容重试
     private static func readSocketsViaLibproc(pid: pid_t) -> [SocketConnectionRecord]? {
+        errno = 0
         let initialBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-        if initialBytes < 0 {
-            return nil
-        }
-        if initialBytes == 0 {
-            return []
+        if initialBytes <= 0 {
+            let err = errno
+            if err == ESRCH {
+                return [] // 进程已退出
+            }
+            if err != 0 {
+                return nil // 触发 lsof 回退
+            }
+            // 进程存活但返回 0 字节（正常进程至少有 stdin/stdout/stderr），视为不可读触发回退
+            return ProcessManager.isPidAlive(pid) ? nil : []
         }
 
         let fdStride = MemoryLayout<proc_fdinfo>.stride
-        let count = Int(initialBytes) / fdStride + 32
-        var fdList = [proc_fdinfo](repeating: proc_fdinfo(), count: count)
-        let actualBytes = fdList.withUnsafeMutableBufferPointer { buf in
-            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, buf.baseAddress, Int32(count * fdStride))
+        var count = max(64, Int(initialBytes) / fdStride + 64)
+        var fdList: [proc_fdinfo] = []
+        var actualBytes: Int32 = 0
+
+        for attempt in 0..<3 {
+            fdList = [proc_fdinfo](repeating: proc_fdinfo(), count: count)
+            errno = 0
+            actualBytes = fdList.withUnsafeMutableBufferPointer { buf in
+                proc_pidinfo(pid, PROC_PIDLISTFDS, 0, buf.baseAddress, Int32(count * fdStride))
+            }
+            if actualBytes <= 0 {
+                let err = errno
+                if err == ESRCH { return [] }
+                return nil
+            }
+            if Int(actualBytes) < count * fdStride || attempt == 2 {
+                break
+            }
+            count *= 2
         }
-        guard actualBytes >= 0 else { return nil }
 
         let actualCount = Int(actualBytes) / fdStride
         var records: [SocketConnectionRecord] = []
@@ -228,19 +293,22 @@ enum SocketAuditor {
 
             var sockInfo = socket_fdinfo()
             let sockInfoSize = Int32(MemoryLayout<socket_fdinfo>.stride)
+            errno = 0
             let ret = proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, &sockInfo, sockInfoSize)
             guard ret == sockInfoSize else { continue }
 
             let kind = sockInfo.psi.soi_kind
+            let family = sockInfo.psi.soi_family
             if kind == SOCKINFO_TCP {
                 let tcp = sockInfo.psi.soi_proto.pri_tcp
                 let stateName = tcpStateName(tcp.tcpsi_state)
-                if let record = buildRecord(pid: pid, proto: "TCP", inSock: tcp.tcpsi_ini, state: stateName) {
+                if let record = buildRecord(pid: pid, proto: "TCP", family: family, inSock: tcp.tcpsi_ini, state: stateName) {
                     records.append(record)
                 }
             } else if kind == SOCKINFO_IN {
+                let protoName = sockInfo.psi.soi_protocol == IPPROTO_UDP ? "UDP" : "IP(\(sockInfo.psi.soi_protocol))"
                 let inSock = sockInfo.psi.soi_proto.pri_in
-                if let record = buildRecord(pid: pid, proto: "UDP", inSock: inSock, state: "UDP") {
+                if let record = buildRecord(pid: pid, proto: protoName, family: family, inSock: inSock, state: protoName) {
                     records.append(record)
                 }
             }
@@ -249,36 +317,37 @@ enum SocketAuditor {
         return records
     }
 
+    /// 修复双栈顺序：先依据 soi_family == AF_INET6 完整解析 16 字节 IPv6（绝不对真实 IPv6 地址截断读 ina_46.i46a_addr4）
     private static func buildRecord(
         pid: pid_t,
         proto: String,
+        family: Int32,
         inSock: in_sockinfo,
         state: String
     ) -> SocketConnectionRecord? {
         let lport = Int(UInt16(bigEndian: UInt16(truncatingIfNeeded: inSock.insi_lport)))
         let fport = Int(UInt16(bigEndian: UInt16(truncatingIfNeeded: inSock.insi_fport)))
 
-        let isIPv4 = (inSock.insi_vflag & UInt8(INI_IPV4)) != 0
-        let isIPv6 = (inSock.insi_vflag & UInt8(INI_IPV6)) != 0
+        let isV4Flag = (inSock.insi_vflag & UInt8(INI_IPV4)) != 0
+        let isV6Flag = (inSock.insi_vflag & UInt8(INI_IPV6)) != 0
         let localHost: String
         let remoteHost: String?
 
-        if isIPv4 {
+        if family == AF_INET6 || (isV6Flag && !isV4Flag) {
+            if isV4Flag && !isV6Flag {
+                // XNU AF_INET6 PCB 承载纯 IPv4 映射连接时仅置 INI_IPV4
+                localHost = formatIPv4(inSock.insi_laddr.ina_46.i46a_addr4) ?? "0.0.0.0"
+                let rawRemote = formatIPv4(inSock.insi_faddr.ina_46.i46a_addr4)
+                remoteHost = (rawRemote != nil && (!isWildcardOrUnspecifiedHost(rawRemote!) || fport > 0)) ? rawRemote : nil
+            } else {
+                localHost = formatIPv6(inSock.insi_laddr.ina_6) ?? "::"
+                let rawRemote = formatIPv6(inSock.insi_faddr.ina_6)
+                remoteHost = (rawRemote != nil && (!isWildcardOrUnspecifiedHost(rawRemote!) || fport > 0)) ? rawRemote : nil
+            }
+        } else if family == AF_INET || isV4Flag {
             localHost = formatIPv4(inSock.insi_laddr.ina_46.i46a_addr4) ?? "0.0.0.0"
             let rawRemote = formatIPv4(inSock.insi_faddr.ina_46.i46a_addr4)
-            if let rawRemote, (!isWildcardOrUnspecifiedHost(rawRemote) || fport > 0) {
-                remoteHost = rawRemote
-            } else {
-                remoteHost = nil
-            }
-        } else if isIPv6 {
-            localHost = formatIPv6(inSock.insi_laddr.ina_6) ?? "::"
-            let rawRemote = formatIPv6(inSock.insi_faddr.ina_6)
-            if let rawRemote, !isWildcardOrUnspecifiedHost(rawRemote) || fport > 0 {
-                remoteHost = rawRemote
-            } else {
-                remoteHost = nil
-            }
+            remoteHost = (rawRemote != nil && (!isWildcardOrUnspecifiedHost(rawRemote!) || fport > 0)) ? rawRemote : nil
         } else {
             return nil
         }
@@ -338,7 +407,7 @@ enum SocketAuditor {
         }
     }
 
-    private static func readSocketsViaLsof(pids: [pid_t]) -> [SocketConnectionRecord] {
+    private static func readSocketsViaLsof(pids: [pid_t]) -> [SocketConnectionRecord]? {
         guard !pids.isEmpty else { return [] }
         let pidArg = pids.map(String.init).joined(separator: ",")
         let process = Process()
@@ -351,10 +420,14 @@ enum SocketAuditor {
             try process.run()
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
-            guard let text = String(data: data, encoding: .utf8) else { return [] }
+            // lsof 在进程无匹配 socket 时返回 exitCode == 1 且 stdout 为空，属正常结果
+            guard process.terminationStatus == 0 || process.terminationStatus == 1,
+                  let text = String(data: data, encoding: .utf8) else {
+                return nil
+            }
             return parseLsofOutput(text)
         } catch {
-            return []
+            return nil
         }
     }
 }

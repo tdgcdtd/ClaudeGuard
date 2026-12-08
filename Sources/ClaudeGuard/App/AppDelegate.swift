@@ -21,7 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        coordinator.watchdog.stopGuarding()
+        coordinator.cleanupBeforeTermination(killRunningClaude: false)
     }
 
     private func setupStatusItem() {
@@ -81,6 +81,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             dotColor = NSColor.systemYellow
             symbolName = "shield.lefthalf.filled"
             titleText = ""
+        case .frozenOnWake:
+            dotColor = NSColor.systemYellow
+            symbolName = "pause.circle.fill"
+            titleText = " 冻结"
         case .blockedPreFlight:
             dotColor = NSColor.systemRed
             symbolName = "exclamationmark.shield"
@@ -143,16 +147,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
 
     func openSettingsWindow() {
         popover?.performClose(nil)
-        if let settingsDraft {
-            settingsDraft.syncFromCoordinator(coordinator)
-        }
         if settingsWindow == nil {
             let draft = PresetSettingsDraft(coordinator: coordinator)
             self.settingsDraft = draft
             let hosting = NSHostingController(rootView: PresetSettingsView(coordinator: coordinator, draft: draft))
             let win = NSWindow(contentViewController: hosting)
             win.title = "ClaudeGuard · 预设与安全配置"
-            win.setContentSize(NSSize(width: 680, height: 480))
+            win.setContentSize(NSSize(width: 720, height: 590))
             win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             win.delegate = self
             win.isReleasedWhenClosed = false
@@ -202,13 +203,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     }
 
     private func confirmAndQuit() {
-        if coordinator.phase.isGuarding {
+        popover?.performClose(nil)
+        if coordinator.phase.isGuarding || coordinator.phase.isFrozen {
+            let isFrozen = coordinator.phase.isFrozen
             let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.messageText = "当前正在守护 Claude Desktop"
-            alert.informativeText = "退出 ClaudeGuard 后，将无法继续监控 Claude Desktop 的代理与直连泄露。建议先熔断或关闭 Claude Desktop 再退出。"
+            alert.messageText = isFrozen ? "当前有已冻结的 Claude Desktop 进程" : "当前正在守护 Claude Desktop"
+            alert.informativeText = isFrozen
+                ? "退出 ClaudeGuard 时，若不强杀，系统会自动解冻 Claude Desktop 且不再继续监控其网络代理。建议直接强杀后退出。"
+                : "退出 ClaudeGuard 后，内置哨兵代理将停止，且无法继续监控 Claude Desktop 的代理与直连泄露。建议先熔断 Claude Desktop 再退出。"
             alert.addButton(withTitle: "立即熔断并退出")
-            alert.addButton(withTitle: "仅退出 ClaudeGuard")
+            alert.addButton(withTitle: isFrozen ? "解冻并退出 ClaudeGuard" : "仅退出 ClaudeGuard")
             alert.addButton(withTitle: "取消")
             if #available(macOS 14.0, *) {
                 NSApp.activate()
@@ -217,12 +222,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             }
             let result = alert.runModal()
             if result == .alertFirstButtonReturn {
-                ProcessManager.killAllClaudeImmediately(claudeAppPath: coordinator.config.claudeAppPath)
+                coordinator.cleanupBeforeTermination(killRunningClaude: true)
                 NSApp.terminate(nil)
             } else if result == .alertSecondButtonReturn {
+                coordinator.cleanupBeforeTermination(killRunningClaude: false)
                 NSApp.terminate(nil)
             }
         } else {
+            coordinator.cleanupBeforeTermination(killRunningClaude: false)
             NSApp.terminate(nil)
         }
     }

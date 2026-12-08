@@ -3,6 +3,7 @@ import AppKit
 
 enum SafeLaunchError: LocalizedError {
     case appBundleMissing(String)
+    case proxyModeUnsupported(String)
     case launchFailed(String)
     case verificationFailed(String)
 
@@ -10,17 +11,17 @@ enum SafeLaunchError: LocalizedError {
         switch self {
         case .appBundleMissing(let path):
             return "未找到 Claude Desktop 应用或可执行文件：\(path)"
+        case .proxyModeUnsupported(let msg):
+            return "代理端口不满足安全锁定条件：\(msg)"
         case .launchFailed(let msg):
             return "启动 Claude Desktop 失败：\(msg)"
         case .verificationFailed(let msg):
-            return "启动后参数复核未通过（已立即强杀防泄露）：\(msg)"
+            return "启动后安全复核未通过（已立即强杀防泄露）：\(msg)"
         }
     }
 }
 
 enum SafeLauncher {
-    private static let lowercaseUuidRegex = try! NSRegularExpression(pattern: "^[a-f0-9-]{36}$")
-
     static func defaultClaudeConfigLibraryDir() -> URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
@@ -29,14 +30,14 @@ enum SafeLauncher {
             .appendingPathComponent("configLibrary", isDirectory: true)
     }
 
+    /// 严格校验标准 36 位全小写 RFC 4122 UUID（符合 Claude Desktop /^[a-f0-9-]{36}$/）
     static func isValidLowercaseConfigId(_ id: String) -> Bool {
-        let range = NSRange(location: 0, length: id.utf16.count)
-        return lowercaseUuidRegex.firstMatch(in: id, options: [], range: range) != nil
+        id.count == 36 && id == id.lowercased() && UUID(uuidString: id) != nil
     }
 
     static func probeHttpConnectProxySupport(preset: ProxyPreset) async -> Bool {
         let resp = await PreFlightChecker.runCurl(arguments: [
-            "-sS",
+            "-f", "-sS",
             "-x", "http://\(preset.proxyHost):\(preset.proxyPort)",
             "--connect-timeout", "3",
             "--max-time", "5",
@@ -45,11 +46,23 @@ enum SafeLauncher {
         return resp.exitCode == 0 && resp.stdout.contains("ip=")
     }
 
-    /// 同步官方本地策略库（~/Library/Application Support/Claude-3p/configLibrary）：
-    /// - disableAutoUpdates: true 关闭内置 Squirrel/NSURLSession 自动更新检查（阻断其绕过代理走系统 TUN 直连）
-    /// - egressProxyUrl: http://<host>:<port> 锁定 Electron defaultSession 出口代理并向子进程注入代理环境变量
+    /// 同步官方本地策略库（~/Library/Application Support/Claude-3p/configLibrary）
     static func syncClaudeLocalConfigLibrary(
         preset: ProxyPreset,
+        supportsHttpProxy: Bool,
+        configLibraryDir: URL? = nil
+    ) throws {
+        try syncClaudeLocalConfigLibrary(
+            effectiveProxyHost: preset.proxyHost,
+            effectiveProxyPort: preset.proxyPort,
+            supportsHttpProxy: supportsHttpProxy,
+            configLibraryDir: configLibraryDir
+        )
+    }
+
+    static func syncClaudeLocalConfigLibrary(
+        effectiveProxyHost: String,
+        effectiveProxyPort: Int,
         supportsHttpProxy: Bool,
         configLibraryDir: URL? = nil
     ) throws {
@@ -92,7 +105,7 @@ enum SafeLauncher {
 
         configDict["disableAutoUpdates"] = true
         if supportsHttpProxy {
-            configDict["egressProxyUrl"] = "http://\(preset.proxyHost):\(preset.proxyPort)"
+            configDict["egressProxyUrl"] = "http://\(effectiveProxyHost):\(effectiveProxyPort)"
         } else {
             configDict.removeValue(forKey: "egressProxyUrl")
         }
@@ -102,10 +115,46 @@ enum SafeLauncher {
         try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configURL.path)
     }
 
+    static func verifyClaudeLocalConfigLibraryIntegrity(
+        expectedProxyHost: String,
+        expectedProxyPort: Int,
+        configLibraryDir: URL? = nil
+    ) -> Bool {
+        let dir = configLibraryDir ?? defaultClaudeConfigLibraryDir()
+        let metaURL = dir.appendingPathComponent("_meta.json", isDirectory: false)
+        guard let metaData = try? Data(contentsOf: metaURL),
+              let meta = try? JSONSerialization.jsonObject(with: metaData) as? [String: Any],
+              let appliedId = meta["appliedId"] as? String,
+              isValidLowercaseConfigId(appliedId) else {
+            return false
+        }
+        let cfgURL = dir.appendingPathComponent("\(appliedId).json", isDirectory: false)
+        guard let cfgData = try? Data(contentsOf: cfgURL),
+              let cfg = try? JSONSerialization.jsonObject(with: cfgData) as? [String: Any] else {
+            return false
+        }
+        let autoUpdateOff = (cfg["disableAutoUpdates"] as? Bool) == true
+        let expectedUrl = "http://\(expectedProxyHost):\(expectedProxyPort)"
+        let proxyPinned = (cfg["egressProxyUrl"] as? String) == expectedUrl
+        return autoUpdateOff && proxyPinned
+    }
+
+    private static func normalizedCleanAppPath(_ raw: String) -> String {
+        var path = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while path.count > 1 && path.hasSuffix("/") {
+            path.removeLast()
+        }
+        return path
+    }
+
     @MainActor
-    static func launch(preset: ProxyPreset, config: AppConfig) async throws -> [ClaudeProcessInfo] {
-        let cleanAppPath = config.claudeAppPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedApp = cleanAppPath.hasSuffix("/") ? String(cleanAppPath.dropLast()) : cleanAppPath
+    static func launch(
+        preset: ProxyPreset,
+        config: AppConfig,
+        sentinelPort: Int?,
+        sessionNonce: String
+    ) async throws -> [ClaudeProcessInfo] {
+        let normalizedApp = normalizedCleanAppPath(config.claudeAppPath)
         let appURL = URL(fileURLWithPath: normalizedApp, isDirectory: true)
         let executablePath = "\(normalizedApp)/Contents/MacOS/Claude"
 
@@ -114,20 +163,59 @@ enum SafeLauncher {
             throw SafeLaunchError.appBundleMissing(executablePath)
         }
 
-        let httpSupported = await probeHttpConnectProxySupport(preset: preset)
-        try syncClaudeLocalConfigLibrary(preset: preset, supportsHttpProxy: httpSupported)
+        let effectiveHost: String
+        let effectivePort: Int
+        if let sentinelPort {
+            // 本地哨兵代理天然双栈（HTTP CONNECT + SOCKS5），无需 5 秒探测且永不降级
+            effectiveHost = "127.0.0.1"
+            effectivePort = sentinelPort
+            try syncClaudeLocalConfigLibrary(
+                effectiveProxyHost: effectiveHost,
+                effectiveProxyPort: effectivePort,
+                supportsHttpProxy: true
+            )
+        } else {
+            // 直连模式：绝不静默删除 egressProxyUrl，端口不支持 HTTP CONNECT 时明确报错阻断
+            let httpSupported = await probeHttpConnectProxySupport(preset: preset)
+            guard httpSupported else {
+                throw SafeLaunchError.proxyModeUnsupported(
+                    "直连模式下端口 \(preset.socks5Endpoint) 未响应 HTTP CONNECT，无法锁定 Claude Desktop 的 egressProxyUrl。建议在设置中开启「内置本地哨兵代理」以兼容纯 SOCKS5 端口。"
+                )
+            }
+            effectiveHost = preset.proxyHost
+            effectivePort = preset.proxyPort
+            try syncClaudeLocalConfigLibrary(
+                effectiveProxyHost: effectiveHost,
+                effectiveProxyPort: effectivePort,
+                supportsHttpProxy: true
+            )
+        }
 
-        // 兼容 Claude Desktop 6.6395.1+（该版本拦截 --host-resolver-rules 等调试开关导致立即 exit(1)）
-        // 使用官方原生支持的 --proxy-server=socks5:// + --proxy-bypass-list + 禁用非代理 UDP WebRTC
-        let proxyArg = "--proxy-server=socks5://\(preset.proxyHost):\(preset.proxyPort)"
+        let proxyArg = "--proxy-server=socks5://\(effectiveHost):\(effectivePort)"
         let bypassArg = "--proxy-bypass-list=127.0.0.1;[::1];localhost"
         let webrtcArg = "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"
+
+        let httpProxyUrl = "http://\(effectiveHost):\(effectivePort)"
+        let socks5hUrl = "socks5h://\(effectiveHost):\(effectivePort)"
 
         let openConfig = NSWorkspace.OpenConfiguration()
         openConfig.activates = true
         openConfig.addsToRecentItems = false
         openConfig.createsNewApplicationInstance = false
         openConfig.arguments = [proxyArg, bypassArg, webrtcArg]
+        // 全栈环境变量预注入 + CLAUDEGUARD_SESSION 派生进程印记（覆盖 MCP / Cowork / Node 子进程）
+        openConfig.environment = [
+            "HTTP_PROXY": httpProxyUrl,
+            "http_proxy": httpProxyUrl,
+            "HTTPS_PROXY": httpProxyUrl,
+            "https_proxy": httpProxyUrl,
+            "ALL_PROXY": socks5hUrl,
+            "all_proxy": socks5hUrl,
+            "NO_PROXY": "127.0.0.1,localhost,::1",
+            "no_proxy": "127.0.0.1,localhost,::1",
+            "NODE_USE_ENV_PROXY": "1",
+            ProcessManager.sessionEnvKey: sessionNonce
+        ]
 
         do {
             _ = try await NSWorkspace.shared.openApplication(at: appURL, configuration: openConfig)
@@ -135,45 +223,67 @@ enum SafeLauncher {
             throw SafeLaunchError.launchFailed(error.localizedDescription)
         }
 
-        // 启动后延迟 1.5 秒复核主进程确实存活且携带目标 --proxy-server 参数
-        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        // 消除 4.5s 启动盲区：启动后 1.5s 内每 250ms 执行脉冲审计（校验直连 Socket 与越权参数）
+        let allowedPorts = Set([effectivePort] + config.allowedLocalIpcPorts)
+        var latestRunning: [ClaudeProcessInfo] = []
 
-        let running = await Task.detached(priority: .userInitiated) {
-            ProcessManager.findClaudeProcesses(claudeAppPath: config.claudeAppPath)
-        }.value
+        for _ in 0..<6 {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            let bundleSnapshot = ProcessManager.snapshotRunningBundleIds()
+            let (procs, audit) = await Task.detached(priority: .userInitiated) {
+                let p = ProcessManager.findClaudeProcesses(
+                    claudeAppPath: config.claudeAppPath,
+                    bundleMap: bundleSnapshot
+                )
+                let a = SocketAuditor.auditProcessesWithStatus(
+                    pids: p.map(\.pid),
+                    allowedLoopbackPorts: allowedPorts
+                )
+                return (p, a)
+            }.value
 
-        let validMain = running.first { proc in
+            latestRunning = procs
+
+            if let leak = audit.leaks.first {
+                ProcessManager.killAllClaudeImmediately(claudeAppPath: config.claudeAppPath, bundleMap: bundleSnapshot)
+                throw SafeLaunchError.verificationFailed("启动瞬间检测到直连外网/越权端口 Socket: PID \(leak.pid) \(leak.proto) -> \(leak.remoteDisplay)")
+            }
+
+            let rogueMains = procs.filter { proc in
+                proc.isMainProcess && !ProcessManager.hasExpectedProxyArgument(
+                    commandLine: proc.commandLine,
+                    arguments: proc.arguments,
+                    proxyHost: effectiveHost,
+                    proxyPort: effectivePort,
+                    allowHttpScheme: true
+                )
+            }
+            if !rogueMains.isEmpty {
+                ProcessManager.killAllClaudeImmediately(claudeAppPath: config.claudeAppPath, bundleMap: bundleSnapshot)
+                throw SafeLaunchError.verificationFailed("检测到未携带 \(proxyArg) 的主进程（可能复用了未受控旧实例）")
+            }
+        }
+
+        let validMain = latestRunning.first { proc in
             proc.isMainProcess && ProcessManager.hasExpectedProxyArgument(
                 commandLine: proc.commandLine,
                 arguments: proc.arguments,
-                proxyHost: preset.proxyHost,
-                proxyPort: preset.proxyPort
+                proxyHost: effectiveHost,
+                proxyPort: effectivePort,
+                allowHttpScheme: true
             )
         }
 
         if validMain == nil {
-            ProcessManager.killAllClaudeImmediately(claudeAppPath: config.claudeAppPath)
-            if running.isEmpty {
+            let bundleSnapshot = ProcessManager.snapshotRunningBundleIds()
+            ProcessManager.killAllClaudeImmediately(claudeAppPath: config.claudeAppPath, bundleMap: bundleSnapshot)
+            if latestRunning.isEmpty {
                 throw SafeLaunchError.verificationFailed("1.5 秒后未检测到存活的 Claude 主进程")
             } else {
                 throw SafeLaunchError.verificationFailed("主进程未携带 \(proxyArg)")
             }
         }
 
-        // 若存在任何未带参数的多余主进程，一并强杀
-        let rogueMains = running.filter { proc in
-            proc.isMainProcess && !ProcessManager.hasExpectedProxyArgument(
-                commandLine: proc.commandLine,
-                arguments: proc.arguments,
-                proxyHost: preset.proxyHost,
-                proxyPort: preset.proxyPort
-            )
-        }
-        if !rogueMains.isEmpty {
-            ProcessManager.killAllClaudeImmediately(claudeAppPath: config.claudeAppPath)
-            throw SafeLaunchError.verificationFailed("检测到未带代理参数的混入主进程")
-        }
-
-        return running
+        return latestRunning
     }
 }
