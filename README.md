@@ -20,6 +20,10 @@ macOS 原生超轻量级菜单栏安全守护工具（Apple Silicon / Intel 通�
   - 当用户关闭「休眠强杀」时，默认启用 **休眠冻结保活**：合盖前挂起哨兵代理并发送内核级 `SIGSTOP` 冻结 Claude 进程，唤醒等待网络与 Clash Verge 稳定并自动通过全量复检后再 `SIGCONT` 无缝解冻（草稿不丢、唤醒瞬间零发包）；退出 ClaudeGuard 时自动清理/解冻，绝不遗留假死进程。
 - **可选只读 Clash Verge (Mihomo) External Controller 拓扑监听**：
   - 在设置中填入本地只读控制地址（如 `http://127.0.0.1:9097`）后，仅通过只读 `GET /proxies` 感知代理组节点切换，第一时间触发紧急出口复验（不修改任何 Clash 配置）。
+- **一键「安全退出 Claude Desktop」（v2.1 新增）**：
+  - 区别于高危应急的「紧急熔断」，运行期点击 **「安全退出 Claude」** 会先保持本地哨兵代理畅通、发送标准 macOS 优雅退出信号让 Electron 正常保存会话与草稿，随后轮询等待最多 3 秒；
+  - 若发现顽固残留的主进程或孤儿 `Claude Helper`，自动先 0ms 断闸再 `SIGKILL` 彻底清零，并按本次会话 `CLAUDEGUARD_SESSION` 印记一并清理派生的 MCP / Node 衍生子进程；
+  - 最终二次复核确认 **0 进程残留**，自动关闭哨兵代理并恢复正常绿灯待机态（不触发红色熔断锁定与告警音）。
 - **全面安全加固**：
   - 彻底封堵熔断锁定态并发绕过、`config.json` 损坏覆写（自动 `.corrupt.<timestamp>` 备份）、Chromium 尾部 `--proxy-server` / `--no-proxy-server` 参数覆盖、HTTP 502/429 错误页误报 IP 漂移、以及 `Claude-3p/configLibrary` 运行期篡改（`DispatchSource` 文件监控）。
 
@@ -48,7 +52,7 @@ macOS 原生超轻量级菜单栏安全守护工具（Apple Silicon / Intel 通�
 ## 安装方式
 
 ### 方式 1：直接下载预编译通用包（推荐）
-前往 [GitHub Releases](https://github.com/tdgcdtd/ClaudeGuard/releases) 下载 `ClaudeGuard-v2.0.0-macOS-universal.zip`，解压后将 `ClaudeGuard.app` 拖入 `/Applications` 即可。
+前往 [GitHub Releases](https://github.com/tdgcdtd/ClaudeGuard/releases) 下载 `ClaudeGuard-v2.1.0-macOS-universal.zip`，解压后将 `ClaudeGuard.app` 拖入 `/Applications` 即可。
 > 因使用本地 ad-hoc 签名，首次打开若提示无法验证开发者，可在系统「隐私与安全性」中点击「仍要打开」，或执行：
 > `xattr -cr /Applications/ClaudeGuard.app`
 

@@ -20,6 +20,8 @@ struct StatusPopoverView: View {
             checkItemsSection
             if let err = coordinator.statusErrorBanner, !coordinator.phase.isLocked {
                 errorNoteBanner(err)
+            } else if let notice = coordinator.statusNoticeBanner, !coordinator.phase.isLocked {
+                noticeNoteBanner(notice)
             }
             actionSection
             Divider()
@@ -116,7 +118,7 @@ struct StatusPopoverView: View {
                     }
                 }
                 .labelsHidden()
-                .disabled(coordinator.phase.isGuarding || coordinator.phase.isFrozen || coordinator.isBusyLaunching)
+                .disabled(coordinator.phase.isGuarding || coordinator.phase.isFrozen || coordinator.isBusyLaunching || coordinator.isBusyStopping)
             }
 
             HStack(spacing: 6) {
@@ -272,29 +274,80 @@ struct StatusPopoverView: View {
             )
     }
 
+    private func noticeNoteBanner(_ text: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 11.5))
+                .foregroundColor(.green)
+            Text(text)
+                .font(.system(size: 11))
+                .foregroundColor(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button {
+                coordinator.dismissNoticeBanner()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .help("关闭提示")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(7)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color.green.opacity(0.10))
+        )
+    }
+
     // MARK: - 4. 核心操作区
 
     @ViewBuilder
     private var actionSection: some View {
         if case .guarding(let startedAt, _, let pidCount, let childCount, let sentinelPort, let lastIpVerifiedAt) = coordinator.phase {
             VStack(spacing: 8) {
-                Button {
-                    coordinator.triggerEmergencyKillSwitch(
-                        reason: "用户手动触发一键紧急熔断",
-                        detail: "主动强杀所有受控 Claude Desktop 进程"
-                    )
-                } label: {
-                    HStack {
-                        Image(systemName: "bolt.slash.fill")
-                        Text("一键紧急熔断（立即切断）")
-                            .fontWeight(.semibold)
+                HStack(spacing: 8) {
+                    Button {
+                        coordinator.requestSafeQuitClaude()
+                    } label: {
+                        HStack(spacing: 5) {
+                            if coordinator.isBusyStopping {
+                                ProgressView().scaleEffect(0.6)
+                            } else {
+                                Image(systemName: "power.circle.fill")
+                            }
+                            Text(coordinator.isBusyStopping ? "安全退出并核查残留..." : "安全退出 Claude")
+                                .fontWeight(.semibold)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 3)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.blue)
+                    .controlSize(.large)
+                    .disabled(coordinator.isBusyStopping)
+                    .help("先发送正常退出信号保存会话与草稿，3 秒内自动清理任何残留 Helper 与衍生子进程，不进入熔断锁定态")
+
+                    Button {
+                        coordinator.triggerEmergencyKillSwitch(
+                            reason: "用户手动触发一键紧急熔断",
+                            detail: "主动强杀所有受控 Claude Desktop 进程"
+                        )
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "bolt.slash.fill")
+                            Text("紧急熔断")
+                                .fontWeight(.semibold)
+                        }
+                        .padding(.vertical, 3)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .controlSize(.large)
+                    .help("0ms 物理断闸并立即 SIGKILL 强杀所有受控进程，进入熔断锁定态")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .controlSize(.large)
 
                 TimelineView(.periodic(from: .now, by: 1.0)) { context in
                     let elapsed = max(0, Int(context.date.timeIntervalSince(startedAt)))

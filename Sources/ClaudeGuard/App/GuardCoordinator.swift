@@ -8,9 +8,11 @@ final class GuardCoordinator: ObservableObject {
     @Published var report: PreFlightReport
     @Published var portHealthList: [PresetPortHealth] = []
     @Published var isBusyLaunching: Bool = false
+    @Published var isBusyStopping: Bool = false
     @Published var isCheckingPorts: Bool = false
     @Published var loginItemEnabled: Bool = false
     @Published var statusErrorBanner: String?
+    @Published var statusNoticeBanner: String?
     @Published var recentLogsText: String = ""
 
     let configStore: ConfigStore
@@ -315,11 +317,12 @@ final class GuardCoordinator: ObservableObject {
     // MARK: - 用户操作
 
     func selectPreset(_ presetId: String) {
-        guard !phase.isGuarding && !phase.isFrozen && !isBusyLaunching else {
-            statusErrorBanner = "守护/启动/冻结期间不可切换预设，请先停止或解除状态"
+        guard !phase.isGuarding && !phase.isFrozen && !isBusyLaunching && !isBusyStopping else {
+            statusErrorBanner = "守护/启动/退出/冻结期间不可切换预设，请先完成当前操作"
             return
         }
         guard config.presets.contains(where: { $0.id == presetId }) else { return }
+        statusNoticeBanner = nil
         config.activeDesktopPresetId = presetId
         saveConfigSilently()
 
@@ -454,9 +457,10 @@ final class GuardCoordinator: ObservableObject {
     }
 
     func requestSafeLaunch() {
-        guard phase.canLaunch, !isBusyLaunching else { return }
+        guard phase.canLaunch, !isBusyLaunching, !isBusyStopping else { return }
 
         // P1 修复：同步加锁，封堵 alert.runModal() 嵌套 RunLoop 期间切换预设或双击重入竞态
+        statusNoticeBanner = nil
         isBusyLaunching = true
         let targetPreset = config.activePreset
 
@@ -581,7 +585,164 @@ final class GuardCoordinator: ObservableObject {
         }
     }
 
+    /// 安全退出 Claude Desktop：
+    /// 1. 退出期间保持内置哨兵代理畅通（防收尾请求直连）；
+    /// 2. 先发标准优雅退出信号让 Electron 正常落盘会话与草稿；
+    /// 3. 最多等待 3 秒，若有残留 Helper/主进程则先 0ms 断闸再 SIGKILL 彻底清零；
+    /// 4. 清理本次会话派生的 Ring 2 子进程，最后复核确认 0 残留并回到正常待机态（不触发熔断锁定）。
+    func requestSafeQuitClaude() {
+        guard !isBusyStopping, !isBusyLaunching else { return }
+        guard phase.isGuarding else { return }
+
+        isBusyStopping = true
+        statusErrorBanner = nil
+        statusNoticeBanner = nil
+        preFlightTask?.cancel()
+        wakeRecoveryTask?.cancel()
+
+        let currentConfig = config
+        let preset = currentConfig.activePreset
+        let sessionNonce = activeSessionNonce
+
+        // 先停止高频巡检与 Clash 监听，避免正常退出触发「进程异常消失」误报；此时保留哨兵代理畅通
+        watchdog.stopGuarding()
+        clashWatcher.stop()
+
+        let initialRing1Pids = ProcessManager.requestGracefulTerminationForClaude(
+            claudeAppPath: currentConfig.claudeAppPath
+        )
+
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isBusyStopping = false }
+
+            let quitReport = await self.waitAndCleanupForSafeQuit(
+                claudeAppPath: currentConfig.claudeAppPath,
+                initialRing1Pids: initialRing1Pids,
+                sessionNonce: sessionNonce,
+                auditDerivedChildren: currentConfig.auditDerivedChildProcesses
+            )
+
+            // 若退出期间用户主动触发了紧急熔断，保持熔断锁定态不覆盖
+            guard !self.phase.isLocked else { return }
+
+            self.stopAllActiveGuards()
+
+            let reason: String
+            let detailParts: [String] = [
+                "初始进程 \(quitReport.initialRing1Pids.count)",
+                "优雅退出 \(quitReport.gracefullyExitedCount)",
+                quitReport.forceKilledRing1Pids.isEmpty ? nil : "强制清理残留 \(quitReport.forceKilledRing1Pids.count) (\(quitReport.forceKilledRing1Pids.map(String.init).joined(separator: ",")))",
+                quitReport.cleanedRing2Pids.isEmpty ? nil : "清理衍生子进程 \(quitReport.cleanedRing2Pids.count) (\(quitReport.cleanedRing2Pids.map(String.init).joined(separator: ",")))",
+                "剩余 \(quitReport.remainingRing1Pids.count)"
+            ].compactMap { $0 }
+
+            if quitReport.isCompletelyClean {
+                if quitReport.forceKilledRing1Pids.isEmpty && quitReport.cleanedRing2Pids.isEmpty {
+                    reason = "安全退出 Claude Desktop 完成（全部优雅退出，0 进程残留）"
+                } else {
+                    reason = "安全退出 Claude Desktop 完成（已自动清零残留进程）"
+                }
+            } else {
+                reason = "安全退出后仍检测到残留 Claude 进程"
+            }
+
+            self.eventLogger.log(
+                level: quitReport.isCompletelyClean ? .info : .warning,
+                presetName: preset.name,
+                reason: reason,
+                detail: detailParts.joined(separator: " | ")
+            )
+            self.refreshRecentLogs()
+
+            await self.runPreFlightCheck(manualUnlock: false)
+
+            if quitReport.isCompletelyClean {
+                var summary = "已安全退出 Claude Desktop，确认 0 进程残留"
+                if !quitReport.forceKilledRing1Pids.isEmpty || !quitReport.cleanedRing2Pids.isEmpty {
+                    var extras: [String] = []
+                    if !quitReport.forceKilledRing1Pids.isEmpty {
+                        extras.append("自动清理 \(quitReport.forceKilledRing1Pids.count) 个残留进程")
+                    }
+                    if !quitReport.cleanedRing2Pids.isEmpty {
+                        extras.append("清理 \(quitReport.cleanedRing2Pids.count) 个衍生子进程")
+                    }
+                    summary = "已安全退出 Claude Desktop（\(extras.joined(separator: "，"))），确认 0 残留"
+                }
+                self.statusNoticeBanner = summary
+            } else {
+                self.statusErrorBanner = "仍有 \(quitReport.remainingRing1Pids.count) 个残留进程未能退出（PID: \(quitReport.remainingRing1Pids.map(String.init).joined(separator: ", "))），请点击一键清理"
+            }
+        }
+    }
+
+    private func waitAndCleanupForSafeQuit(
+        claudeAppPath: String,
+        initialRing1Pids: [pid_t],
+        sessionNonce: String?,
+        auditDerivedChildren: Bool
+    ) async -> SafeQuitReport {
+        // 阶段 1：最多优雅等待 3.0 秒（每 150ms 核查一次 Ring 1 进程）
+        let deadline = Date().addingTimeInterval(3.0)
+        var stubborn: [ClaudeProcessInfo] = []
+        while Date() < deadline {
+            if phase.isLocked { break }
+            let bundleSnapshot = ProcessManager.snapshotRunningBundleIds()
+            let remaining = await Task.detached(priority: .userInitiated) {
+                ProcessManager.findClaudeProcesses(claudeAppPath: claudeAppPath, bundleMap: bundleSnapshot)
+            }.value
+            stubborn = remaining
+            if remaining.isEmpty {
+                break
+            }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        }
+
+        // 阶段 2：若 3 秒后仍有顽固残留，先 0ms 物理断哨兵闸门，再强制清零所有 Ring 1 进程
+        var forceKilledRing1: [pid_t] = []
+        if !stubborn.isEmpty && !phase.isLocked {
+            sentinelProxy.shutGateImmediately()
+            let bundleSnapshot = ProcessManager.snapshotRunningBundleIds()
+            forceKilledRing1 = await Task.detached(priority: .userInitiated) {
+                ProcessManager.killAllClaudeImmediately(claudeAppPath: claudeAppPath, bundleMap: bundleSnapshot)
+            }.value
+        }
+
+        // 阶段 3：清理带有本次 CLAUDEGUARD_SESSION 印记的 Ring 2 衍生子进程（如 MCP / Node）
+        let cleanedRing2: [pid_t]
+        if auditDerivedChildren, let nonce = sessionNonce, !nonce.isEmpty {
+            cleanedRing2 = await Task.detached(priority: .userInitiated) {
+                ProcessManager.cleanupDerivedSessionChildren(sessionNonce: nonce, graceMs: 500)
+            }.value
+        } else {
+            cleanedRing2 = []
+        }
+
+        // 阶段 4：最终复核确认 0 残留
+        let finalBundle = ProcessManager.snapshotRunningBundleIds()
+        let finalRemaining = await Task.detached(priority: .userInitiated) {
+            ProcessManager.findClaudeProcesses(claudeAppPath: claudeAppPath, bundleMap: finalBundle)
+        }.value
+
+        let forceKilledSet = Set(forceKilledRing1)
+        let remainingSet = Set(finalRemaining.map(\.pid))
+        let gracefullyExited = initialRing1Pids.filter { !forceKilledSet.contains($0) && !remainingSet.contains($0) }.count
+
+        return SafeQuitReport(
+            initialRing1Pids: initialRing1Pids,
+            gracefullyExitedCount: gracefullyExited,
+            forceKilledRing1Pids: forceKilledRing1,
+            cleanedRing2Pids: cleanedRing2,
+            remainingRing1Pids: finalRemaining.map(\.pid).sorted()
+        )
+    }
+
+    func dismissNoticeBanner() {
+        statusNoticeBanner = nil
+    }
+
     func triggerEmergencyKillSwitch(reason: String, detail: String) {
+        statusNoticeBanner = nil
         preFlightTask?.cancel()
         wakeRecoveryTask?.cancel()
 

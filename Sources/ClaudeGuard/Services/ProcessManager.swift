@@ -21,6 +21,19 @@ struct DerivedChildProcessInfo: Equatable, Sendable {
     var matchedBySessionStamp: Bool
 }
 
+struct SafeQuitReport: Equatable, Sendable {
+    var initialRing1Pids: [pid_t]
+    var gracefullyExitedCount: Int
+    var forceKilledRing1Pids: [pid_t]
+    var cleanedRing2Pids: [pid_t]
+    var remainingRing1Pids: [pid_t]
+
+    var isCompletelyClean: Bool { remainingRing1Pids.isEmpty }
+    var totalAffectedCount: Int {
+        Set(initialRing1Pids + forceKilledRing1Pids + cleanedRing2Pids).count
+    }
+}
+
 enum ProcessManager {
     static let claudeBundleId = "com.anthropic.claudefordesktop"
     static let claudeGuardBundleId = "com.claudeguard.app"
@@ -488,6 +501,102 @@ enum ProcessManager {
             return true
         }
         return errno == EPERM
+    }
+
+    /// 优雅请求退出 Claude Desktop（主进程走 NSRunningApplication.terminate 触发正常保存落盘，兜底 SIGTERM）
+    @MainActor
+    static func requestGracefulTerminationForClaude(
+        claudeAppPath: String = "/Applications/Claude.app"
+    ) -> [pid_t] {
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        let bundleMap = snapshotRunningBundleIds()
+        let initial = findClaudeProcesses(claudeAppPath: claudeAppPath, bundleMap: bundleMap)
+        var signaledMainPids: Set<pid_t> = []
+
+        for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier == claudeBundleId {
+            let pid = app.processIdentifier
+            if pid > 1 && pid != selfPid {
+                _ = app.terminate()
+                signaledMainPids.insert(pid)
+            }
+        }
+
+        // 若主进程未能通过 NSRunningApplication 匹配到（例如自定义路径安装），补发 SIGTERM
+        for proc in initial where proc.isMainProcess && !signaledMainPids.contains(proc.pid) {
+            _ = Darwin.kill(proc.pid, SIGTERM)
+            signaledMainPids.insert(proc.pid)
+        }
+
+        // 若已无主进程存活但存在孤儿 Helper，直接向这些 Helper 发送 SIGTERM
+        if signaledMainPids.isEmpty {
+            for proc in initial {
+                _ = Darwin.kill(proc.pid, SIGTERM)
+            }
+        }
+
+        return initial.map(\.pid).sorted()
+    }
+
+    /// 清理带有本次 CLAUDEGUARD_SESSION 环境变量印记的 Ring 2 衍生子进程（严格防误杀无关进程）
+    static func cleanupDerivedSessionChildren(
+        sessionNonce: String?,
+        graceMs: Int = 500
+    ) -> [pid_t] {
+        guard let nonce = sessionNonce?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !nonce.isEmpty else {
+            return []
+        }
+
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        let myUid = getuid()
+        var stampedChildren: [(pid: pid_t, startTimeSec: Int64)] = []
+
+        for pid in allProcessIds() where pid > 1 && pid != selfPid {
+            guard let meta = bsdMeta(for: pid), meta.uid == myUid else { continue }
+            guard let parsed = procArgsAndEnv(for: pid),
+                  parsed.environment[sessionEnvKey] == nonce else {
+                continue
+            }
+            let path = executablePath(for: pid) ?? ""
+            if path.hasSuffix("/ClaudeGuard") || path.contains("/ClaudeGuard.app/") {
+                continue
+            }
+            stampedChildren.append((pid: pid, startTimeSec: meta.startTimeSec))
+        }
+
+        guard !stampedChildren.isEmpty else { return [] }
+
+        var affected: Set<pid_t> = []
+        for child in stampedChildren {
+            if Darwin.kill(child.pid, SIGTERM) == 0 {
+                affected.insert(child.pid)
+            }
+        }
+
+        if graceMs > 0 {
+            let deadline = Date().addingTimeInterval(Double(graceMs) / 1000.0)
+            while Date() < deadline {
+                let anyAlive = stampedChildren.contains { isPidAlive($0.pid) }
+                if !anyAlive {
+                    return Array(affected).sorted()
+                }
+                usleep(40_000)
+            }
+        }
+
+        for child in stampedChildren where isPidAlive(child.pid) {
+            if let meta = bsdMeta(for: child.pid), child.startTimeSec > 0, meta.startTimeSec != child.startTimeSec {
+                continue
+            }
+            let currentPath = executablePath(for: child.pid) ?? ""
+            if currentPath.hasSuffix("/ClaudeGuard") || currentPath.contains("/ClaudeGuard.app/") {
+                continue
+            }
+            if Darwin.kill(child.pid, SIGKILL) == 0 {
+                affected.insert(child.pid)
+            }
+        }
+        return Array(affected).sorted()
     }
 
     /// 熔断秒杀：先原子 SIGSTOP 全部受控进程阻止主进程继续派生新 Helper，再先主后子 SIGKILL

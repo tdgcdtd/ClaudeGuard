@@ -599,4 +599,32 @@ struct ClaudeGuardCoreTests {
         // 若外部篡改了端口，完整性校验必须立即报错
         #expect(!SafeLauncher.verifyClaudeLocalConfigLibraryIntegrity(expectedProxyHost: "127.0.0.1", expectedProxyPort: 17892, configLibraryDir: tempDir))
     }
+
+    @Test("SafeQuitReport 残留判定与 Ring 2 衍生子进程零误杀保护")
+    func safeQuitReportAndZeroFalseKill() {
+        let cleanReport = SafeQuitReport(
+            initialRing1Pids: [1001, 1002, 1003],
+            gracefullyExitedCount: 2,
+            forceKilledRing1Pids: [1003],
+            cleanedRing2Pids: [2001],
+            remainingRing1Pids: []
+        )
+        #expect(cleanReport.isCompletelyClean)
+        #expect(cleanReport.totalAffectedCount == 4)
+
+        let residualReport = SafeQuitReport(
+            initialRing1Pids: [1001, 1002],
+            gracefullyExitedCount: 1,
+            forceKilledRing1Pids: [],
+            cleanedRing2Pids: [],
+            remainingRing1Pids: [1002]
+        )
+        #expect(!residualReport.isCompletelyClean)
+
+        // 空 nonce 或不存在的随机 nonce 绝不能误杀当前进程或任何无关进程
+        #expect(ProcessManager.cleanupDerivedSessionChildren(sessionNonce: nil, graceMs: 0).isEmpty)
+        #expect(ProcessManager.cleanupDerivedSessionChildren(sessionNonce: "   ", graceMs: 0).isEmpty)
+        let unmatched = ProcessManager.cleanupDerivedSessionChildren(sessionNonce: "non-existent-\(UUID().uuidString)", graceMs: 0)
+        #expect(unmatched.isEmpty)
+    }
 }
