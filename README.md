@@ -57,7 +57,7 @@ macOS 原生超轻量级菜单栏安全守护工具（Apple Silicon / Intel 通�
 ## 安装方式
 
 ### 方式 1：直接下载预编译通用包（推荐）
-前往 [GitHub Releases](https://github.com/tdgcdtd/ClaudeGuard/releases) 下载 `ClaudeGuard-v2.2.0-macOS-universal.zip`，解压后将 `ClaudeGuard.app` 拖入 `/Applications` 即可。
+前往 [GitHub Releases](https://github.com/tdgcdtd/ClaudeGuard/releases) 下载 `ClaudeGuard-v2.2.1-macOS-universal.zip`，解压后将 `ClaudeGuard.app` 拖入 `/Applications` 即可。
 > 因使用本地 ad-hoc 签名，首次打开若提示无法验证开发者，可在系统「隐私与安全性」中点击「仍要打开」，或执行：
 > `xattr -cr /Applications/ClaudeGuard.app`
 

@@ -194,11 +194,13 @@ final class GuardCoordinator: ObservableObject {
             guard let self else { return }
             guard !self.phase.isLocked && !self.phase.isFrozen else { return }
             self.stopAllActiveGuards()
+            self.phase = .checking
             self.eventLogger.log(
                 level: .info,
                 presetName: self.config.activePreset.name,
-                reason: "Claude Desktop 已正常退出，关闭哨兵代理并停止高频巡检"
+                reason: "受控 Claude 进程（Desktop / CLI）已全部退出，关闭哨兵代理并停止高频巡检"
             )
+            self.refreshRecentLogs()
             Task {
                 await self.runPreFlightCheck(manualUnlock: false)
             }
@@ -353,7 +355,8 @@ final class GuardCoordinator: ObservableObject {
     func runPreFlightCheck(
         manualUnlock: Bool,
         preserveErrorBanner: Bool = false,
-        fromWakeRecovery: Bool = false
+        fromWakeRecovery: Bool = false,
+        keepGuardingPhase: Bool = false
     ) async {
         preFlightTask?.cancel()
         if !fromWakeRecovery {
@@ -373,7 +376,7 @@ final class GuardCoordinator: ObservableObject {
             watchdog.isKillSwitchLocked = false
         }
 
-        let keepActiveUI = phase.isFrozen || phase.isGuarding
+        let keepActiveUI = phase.isFrozen || (keepGuardingPhase && phase.isGuarding)
         if !keepActiveUI {
             phase = .checking
         }
@@ -398,7 +401,7 @@ final class GuardCoordinator: ObservableObject {
             self.report = finalReport
             self.portHealthList = ports
 
-            if self.phase.isGuarding || (self.phase.isLocked && !manualUnlock) || keepActiveUI {
+            if (keepGuardingPhase && self.phase.isGuarding) || (self.phase.isLocked && !manualUnlock) || keepActiveUI {
                 return
             }
 
@@ -555,6 +558,13 @@ final class GuardCoordinator: ObservableObject {
             switch exitCheck {
             case .matched:
                 guard !self.phase.isLocked, !self.phase.isGuarding, !self.isBusyStopping else { return }
+                // 再次确认 CLI 仍存活（过滤 claude --version 等瞬时退出命令，避免无谓闪进守护态）
+                let stillAliveCli = await Task.detached(priority: .utility) {
+                    ProcessManager.findClaudeCliProcesses(claudeAppPath: currentConfig.claudeAppPath)
+                }.value
+                guard !stillAliveCli.isEmpty, !self.phase.isLocked, !self.phase.isGuarding, !self.isBusyStopping else {
+                    return
+                }
                 self.enterGuardingState(
                     preset: preset,
                     config: currentConfig,
@@ -563,13 +573,13 @@ final class GuardCoordinator: ObservableObject {
                     sentinelPort: nil,
                     sessionNonce: nil,
                     controlledPidCount: 0,
-                    cliPidCount: cliProcs.count
+                    cliPidCount: stillAliveCli.count
                 )
                 self.eventLogger.log(
                     level: .launch,
                     presetName: preset.name,
                     reason: "检测到 Claude Code CLI 启动，已自动接管实时守护",
-                    detail: "CLI PID: \(cliProcs.map { String($0.pid) }.joined(separator: ", ")) | 代理 \(preset.socks5Endpoint)"
+                    detail: "CLI PID: \(stillAliveCli.map { String($0.pid) }.joined(separator: ", ")) | 代理 \(preset.socks5Endpoint)"
                 )
                 self.eventLogger.sendNotification(
                     title: "🛡️ ClaudeGuard 已自动守护 Claude Code CLI",
@@ -646,8 +656,8 @@ final class GuardCoordinator: ObservableObject {
         statusErrorBanner = nil
         defer { isBusyLaunching = false }
 
-        // 启动前自动复检
-        await runPreFlightCheck(manualUnlock: false)
+        // 启动前自动复检（若当前处于单 CLI 守护态则保留守护 UI 直到 Desktop 启动完成）
+        await runPreFlightCheck(manualUnlock: false, keepGuardingPhase: phase.isGuarding)
 
         // P0 修复：严格断言未处于熔断锁、预设未漂移且体检全通过
         guard !phase.isLocked else {
@@ -786,6 +796,7 @@ final class GuardCoordinator: ObservableObject {
             guard !self.phase.isLocked else { return }
 
             self.stopAllActiveGuards()
+            self.phase = .checking
 
             let reason: String
             let detailParts: [String] = [
