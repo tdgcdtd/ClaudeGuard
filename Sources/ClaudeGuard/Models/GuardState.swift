@@ -10,6 +10,7 @@ enum GuardPhase: Equatable, Sendable {
         startedAt: Date,
         presetId: String,
         controlledPidCount: Int,
+        cliPidCount: Int,
         ring2ChildCount: Int,
         sentinelPort: Int?,
         lastIpVerifiedAt: Date?
@@ -40,7 +41,10 @@ enum GuardPhase: Equatable, Sendable {
         switch self {
         case .readySafe, .readyWithWarning:
             return true
-        case .checking, .wakingUp, .blockedPreFlight, .guarding, .frozenOnWake, .killSwitchLocked:
+        case .guarding(_, _, let desktopCount, let cliCount, _, _, _):
+            // 仅在守护 Claude Code CLI 且 Desktop 未启动时，允许继续一键安全启动 Desktop
+            return desktopCount == 0 && cliCount > 0
+        case .checking, .wakingUp, .blockedPreFlight, .frozenOnWake, .killSwitchLocked:
             return false
         }
     }

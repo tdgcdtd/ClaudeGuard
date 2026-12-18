@@ -15,8 +15,11 @@ final class WatchdogService {
     private var exitIpTask: Task<Void, Never>?
     private var pathVerifyTask: Task<Void, Never>?
     private var urgentVerifyTask: Task<Void, Never>?
+    private var cliDiscoveryTask: Task<Void, Never>?
     private var configLibraryWatcher: DispatchSourceFileSystemObject?
     private var configLibraryFd: Int32 = -1
+    private var cliSettingsWatcher: DispatchSourceFileSystemObject?
+    private var cliSettingsFd: Int32 = -1
 
     private var activeConfig: AppConfig?
     private var activePreset: ProxyPreset?
@@ -34,9 +37,10 @@ final class WatchdogService {
 
     var onTriggerKillSwitch: ((_ reason: String, _ detail: String) -> Void)?
     var onProcessExitedNormally: (() -> Void)?
-    var onProcessCountUpdated: ((_ ring1Count: Int, _ ring2Count: Int) -> Void)?
+    var onProcessCountUpdated: ((_ ring1Count: Int, _ cliCount: Int, _ ring2Count: Int) -> Void)?
     var onIpVerifiedUpdated: ((_ date: Date) -> Void)?
     var onDerivedChildLeakHandled: ((_ child: DerivedChildProcessInfo, _ leak: SocketConnectionRecord) -> Void)?
+    var onClaudeCliDetected: ((_ cliProcesses: [ClaudeCliProcessInfo]) -> Void)?
     var onHoldSentinelRequested: ((_ hold: Bool) -> Void)?
     var onWillSleepAction: (() -> Void)?
     var onDidWakeAction: (() -> Void)?
@@ -46,6 +50,7 @@ final class WatchdogService {
         self.activeConfig = initialConfig
         installWorkspaceObservers()
         installPathMonitor()
+        syncCliDiscoveryMonitorState()
     }
 
     func updateConfigSnapshot(_ config: AppConfig) {
@@ -53,6 +58,33 @@ final class WatchdogService {
         self.activeConfig = config
         if !isGuardingActive {
             self.activePreset = config.activePreset
+        }
+        syncCliDiscoveryMonitorState()
+    }
+
+    /// 空闲态极轻量 CLI 发现巡检（每 3 秒纯 C 遍历，仅在启用 guardClaudeCli 且非守护态时运行）
+    private func syncCliDiscoveryMonitorState() {
+        let shouldMonitor = (activeConfig?.guardClaudeCli ?? false) && !isGuardingActive
+        if shouldMonitor {
+            guard cliDiscoveryTask == nil else { return }
+            cliDiscoveryTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    guard !Task.isCancelled, let self, !self.isGuardingActive else { break }
+                    guard let cfg = self.activeConfig, cfg.guardClaudeCli else { break }
+                    let appPath = cfg.claudeAppPath
+                    let foundCli = await Task.detached(priority: .utility) {
+                        ProcessManager.findClaudeCliProcesses(claudeAppPath: appPath)
+                    }.value
+                    guard !Task.isCancelled, !self.isGuardingActive else { break }
+                    if !foundCli.isEmpty {
+                        self.onClaudeCliDetected?(foundCli)
+                    }
+                }
+            }
+        } else {
+            cliDiscoveryTask?.cancel()
+            cliDiscoveryTask = nil
         }
     }
 
@@ -75,14 +107,20 @@ final class WatchdogService {
         self.isGuardingActive = true
         self.consecutiveEmptyProcessTicks = 0
         self.consecutiveAuditFailureTicks = 0
+        syncCliDiscoveryMonitorState()
 
         let fastInterval = UInt64(max(1, config.fastProbeIntervalSec)) * 1_000_000_000
         let auditInterval = UInt64(max(1, config.socketAuditIntervalSec)) * 1_000_000_000
         let exitInterval = UInt64(max(5, config.exitIpVerifyIntervalSec)) * 1_000_000_000
         let frozenAppPath = config.claudeAppPath
-        let allowedLoopbackPorts = Set([effectiveProxyPort] + config.allowedLocalIpcPorts)
+        let desktopAllowedPorts = Set([effectiveProxyPort] + config.allowedLocalIpcPorts)
+        let cliAllowedPorts = Set([preset.proxyPort] + config.allowedLocalIpcPorts)
+        let combinedChildAllowedPorts = desktopAllowedPorts.union(cliAllowedPorts)
 
         startConfigLibraryWatcher(expectedHost: effectiveProxyHost, expectedPort: effectiveProxyPort, generation: gen)
+        if config.guardClaudeCli {
+            startCliSettingsWatcher(expectedPreset: preset, generation: gen)
+        }
 
         // Loop A：首轮零延迟 + 每 fastProbeIntervalSec 秒本地上游代理端口心跳
         probeTask = Task { [weak self] in
@@ -125,20 +163,29 @@ final class WatchdogService {
 
                 let auditResult = await Task.detached(priority: .utility) { () -> (
                     processes: [ClaudeProcessInfo],
+                    cliProcesses: [ClaudeCliProcessInfo],
                     derivedChildren: [DerivedChildProcessInfo],
                     rogueFound: ClaudeProcessInfo?,
+                    cliProxyConflict: (ClaudeCliProcessInfo, String)?,
                     ring1Audit: SocketAuditOutcome,
+                    cliAudit: SocketAuditOutcome,
                     ring2Leak: (DerivedChildProcessInfo, SocketConnectionRecord)?
                 ) in
                     let procs = ProcessManager.findClaudeProcesses(
                         claudeAppPath: frozenAppPath,
                         bundleMap: bundleSnapshot
                     )
-                    guard !procs.isEmpty else {
-                        return ([], [], nil, SocketAuditOutcome(leaks: [], auditFailedPids: [], totalSocketsInspected: 0), nil)
+                    let cliProcs = snapshotConfig.guardClaudeCli
+                        ? ProcessManager.findClaudeCliProcesses(claudeAppPath: frozenAppPath)
+                        : []
+
+                    let emptyAudit = SocketAuditOutcome(leaks: [], auditFailedPids: [], totalSocketsInspected: 0)
+                    guard !procs.isEmpty || !cliProcs.isEmpty else {
+                        return ([], [], [], nil, nil, emptyAudit, emptyAudit, nil)
                     }
+
                     let rogue: ClaudeProcessInfo?
-                    if snapshotConfig.guardRogueLaunch {
+                    if snapshotConfig.guardRogueLaunch && !procs.isEmpty {
                         rogue = procs.first { proc in
                             proc.isMainProcess && !ProcessManager.hasExpectedProxyArgument(
                                 commandLine: proc.commandLine,
@@ -152,22 +199,44 @@ final class WatchdogService {
                         rogue = nil
                     }
 
-                    let ring1Audit = SocketAuditor.auditProcessesWithStatus(
-                        pids: procs.map(\.pid),
-                        allowedLoopbackPorts: allowedLoopbackPorts
-                    )
+                    var cliConflict: (ClaudeCliProcessInfo, String)?
+                    for cli in cliProcs {
+                        if let conflict = ProcessManager.conflictingCliProxyEnvironment(
+                            environment: cli.environment,
+                            expectedHost: preset.proxyHost,
+                            expectedPort: preset.proxyPort
+                        ) {
+                            cliConflict = (cli, conflict)
+                            break
+                        }
+                    }
+
+                    let ring1Audit = procs.isEmpty
+                        ? emptyAudit
+                        : SocketAuditor.auditProcessesWithStatus(
+                            pids: procs.map(\.pid),
+                            allowedLoopbackPorts: desktopAllowedPorts
+                        )
+
+                    let cliAudit = cliProcs.isEmpty
+                        ? emptyAudit
+                        : SocketAuditor.auditProcessesWithStatus(
+                            pids: cliProcs.map(\.pid),
+                            allowedLoopbackPorts: cliAllowedPorts
+                        )
 
                     var derived: [DerivedChildProcessInfo] = []
                     var foundRing2Leak: (DerivedChildProcessInfo, SocketConnectionRecord)?
                     if snapshotConfig.auditDerivedChildProcesses {
                         derived = ProcessManager.findDerivedChildProcesses(
                             ring1Processes: procs,
+                            cliProcesses: cliProcs,
                             sessionNonce: sessionNonce
                         )
                         if !derived.isEmpty {
                             let childAudit = SocketAuditor.auditProcessesWithStatus(
                                 pids: derived.map(\.pid),
-                                allowedLoopbackPorts: allowedLoopbackPorts
+                                allowedLoopbackPorts: combinedChildAllowedPorts
                             )
                             if let leak = childAudit.leaks.first,
                                let culprit = derived.first(where: { $0.pid == leak.pid }) {
@@ -176,13 +245,13 @@ final class WatchdogService {
                         }
                     }
 
-                    return (procs, derived, rogue, ring1Audit, foundRing2Leak)
+                    return (procs, cliProcs, derived, rogue, cliConflict, ring1Audit, cliAudit, foundRing2Leak)
                 }.value
 
                 guard !Task.isCancelled, self.isGuardingActive, self.guardGeneration == gen else { break }
 
-                // 连续 2 次枚举为空才撤防，防止 Electron app.relaunch() 瞬间交替或偶发系统调用抖动误撤防
-                if auditResult.processes.isEmpty {
+                // 连续 2 次桌面端与 CLI 枚举均为空才撤防
+                if auditResult.processes.isEmpty && auditResult.cliProcesses.isEmpty {
                     self.consecutiveEmptyProcessTicks += 1
                     if self.consecutiveEmptyProcessTicks >= 2 {
                         self.stopGuarding()
@@ -193,21 +262,42 @@ final class WatchdogService {
                 }
                 self.consecutiveEmptyProcessTicks = 0
 
-                self.onProcessCountUpdated?(auditResult.processes.count, auditResult.derivedChildren.count)
+                self.onProcessCountUpdated?(
+                    auditResult.processes.count,
+                    auditResult.cliProcesses.count,
+                    auditResult.derivedChildren.count
+                )
 
                 if let firstLeak = auditResult.ring1Audit.leaks.first {
                     self.onTriggerKillSwitch?(
-                        "检测到直连外网或越权端口 Socket",
+                        "检测到 Claude Desktop 直连外网或越权端口 Socket",
                         "PID \(firstLeak.pid) \(firstLeak.proto) -> \(firstLeak.remoteDisplay)"
                     )
                     break
                 }
 
+                if let cliLeak = auditResult.cliAudit.leaks.first {
+                    self.onTriggerKillSwitch?(
+                        "检测到 Claude Code CLI 直连外网或越权端口 Socket",
+                        "CLI PID \(cliLeak.pid) \(cliLeak.proto) -> \(cliLeak.remoteDisplay)"
+                    )
+                    break
+                }
+
+                if let (cliProc, conflictDesc) = auditResult.cliProxyConflict {
+                    self.onTriggerKillSwitch?(
+                        "检测到 Claude Code CLI 代理环境变量冲突",
+                        "CLI PID \(cliProc.pid) \(conflictDesc)"
+                    )
+                    break
+                }
+
                 // 若 libproc 与 lsof 双重审计连续 2 轮失败，fail-closed 熔断，防止静默失明
-                if !auditResult.ring1Audit.auditFailedPids.isEmpty {
+                let failedPids = auditResult.ring1Audit.auditFailedPids + auditResult.cliAudit.auditFailedPids
+                if !failedPids.isEmpty {
                     self.consecutiveAuditFailureTicks += 1
                     if self.consecutiveAuditFailureTicks >= 2 {
-                        let pidsStr = auditResult.ring1Audit.auditFailedPids.map(String.init).joined(separator: ",")
+                        let pidsStr = failedPids.map(String.init).joined(separator: ",")
                         self.onTriggerKillSwitch?(
                             "Socket 审计连续失败（Fail-Closed 保护）",
                             "无法读取存活 Claude 进程 (PID \(pidsStr)) 的网络连接状态"
@@ -359,6 +449,8 @@ final class WatchdogService {
         urgentVerifyTask?.cancel()
         urgentVerifyTask = nil
         stopConfigLibraryWatcher()
+        stopCliSettingsWatcher()
+        syncCliDiscoveryMonitorState()
     }
 
     // MARK: - Claude-3p/configLibrary 策略目录内核事件守卫（0% CPU）
@@ -402,6 +494,47 @@ final class WatchdogService {
             watcher.cancel()
             configLibraryWatcher = nil
             configLibraryFd = -1
+        }
+    }
+
+    // MARK: - ~/.claude 代理锁目录内核事件守卫（0% CPU）
+
+    private func startCliSettingsWatcher(expectedPreset: ProxyPreset, generation: UInt64) {
+        stopCliSettingsWatcher()
+        let dir = ClaudeCliGuard.defaultSettingsURL().deletingLastPathComponent()
+        let fd = open(dir.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+        cliSettingsFd = fd
+
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .rename, .delete, .extend],
+            queue: DispatchQueue.global(qos: .utility)
+        )
+        source.setEventHandler { [weak self] in
+            let status = ClaudeCliGuard.inspectSettingsProxy(for: expectedPreset)
+            if !status.isSynced {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isGuardingActive, self.guardGeneration == generation else { return }
+                    self.onSecurityWarning?(
+                        "检测到 ~/.claude/settings.json 代理锁变更",
+                        "Claude Code CLI 代理配置已不再匹配 \(ClaudeCliGuard.expectedHttpProxyUrl(for: expectedPreset))，请在 ClaudeGuard 中重新同步"
+                    )
+                }
+            }
+        }
+        source.setCancelHandler {
+            close(fd)
+        }
+        cliSettingsWatcher = source
+        source.resume()
+    }
+
+    private func stopCliSettingsWatcher() {
+        if let watcher = cliSettingsWatcher {
+            watcher.cancel()
+            cliSettingsWatcher = nil
+            cliSettingsFd = -1
         }
     }
 
@@ -477,11 +610,14 @@ final class WatchdogService {
                 guard self.isGuardingActive, self.guardGeneration == gen else { return }
                 let bundleSnapshot = ProcessManager.snapshotRunningBundleIds()
                 let appPath = self.activeConfig?.claudeAppPath ?? "/Applications/Claude.app"
-                let remaining = await Task.detached(priority: .utility) {
-                    ProcessManager.findClaudeProcesses(claudeAppPath: appPath, bundleMap: bundleSnapshot)
+                let guardCli = self.activeConfig?.guardClaudeCli ?? false
+                let remainingTuple = await Task.detached(priority: .utility) { () -> (Int, Int) in
+                    let desktop = ProcessManager.findClaudeProcesses(claudeAppPath: appPath, bundleMap: bundleSnapshot)
+                    let cli = guardCli ? ProcessManager.findClaudeCliProcesses(claudeAppPath: appPath) : []
+                    return (desktop.count, cli.count)
                 }.value
                 guard self.isGuardingActive, self.guardGeneration == gen else { return }
-                if remaining.isEmpty {
+                if remainingTuple.0 == 0 && remainingTuple.1 == 0 {
                     self.stopGuarding()
                     self.onProcessExitedNormally?()
                 }

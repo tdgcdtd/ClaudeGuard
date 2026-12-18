@@ -174,6 +174,13 @@ struct PresetSettingsView: View {
             .padding(.leading, 12)
 
             VStack(alignment: .leading, spacing: 5) {
+                Toggle("自动守护 Claude Code CLI（发现终端/Orca 启动 claude 后自动接管 Socket 审计与出口复验）", isOn: $draft.draftConfig.guardClaudeCli)
+                Toggle("自动同步 ~/.claude/settings.json 代理锁至当前活跃预设（确保 CLI 与 Desktop 同区）", isOn: $draft.draftConfig.syncClaudeCliProxy)
+                    .disabled(!draft.draftConfig.guardClaudeCli)
+                    .padding(.leading, 16)
+                Toggle("合盖休眠前自动切断运行中的 Claude Code CLI 进程", isOn: $draft.draftConfig.killCliOnSleep)
+                    .disabled(!draft.draftConfig.guardClaudeCli)
+                    .padding(.leading, 16)
                 Toggle("启用内置双协议本地哨兵代理（推荐：0ms TCP RST 断闸 + 统一 HTTP/SOCKS5 代理 + 拦截 L7 IPv6）", isOn: $draft.draftConfig.useLocalSentinelProxy)
                 Toggle("检测到 IPv6 出口泄露时阻断启动（推荐开启）", isOn: $draft.draftConfig.blockOnIpv6Leak)
                 Toggle("未启用休眠强杀时，合盖自动 SIGSTOP 冻结 Claude 进程（唤醒复检通过后自动解冻）", isOn: $draft.draftConfig.freezeDesktopOnSleep)
@@ -197,6 +204,11 @@ struct PresetSettingsView: View {
                 coordinator.reloadConfigFromDisk()
                 draft.syncFromCoordinator(coordinator)
                 draft.feedbackMessage = "已重新加载磁盘配置"
+            }
+
+            Button("同步 CLI 代理锁") {
+                coordinator.syncClaudeCliProxyNow()
+                draft.feedbackMessage = "已同步 ~/.claude/settings.json"
             }
 
             if let feedbackMessage = draft.feedbackMessage {

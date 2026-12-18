@@ -20,6 +20,11 @@ macOS 原生超轻量级菜单栏安全守护工具（Apple Silicon / Intel 通�
   - 当用户关闭「休眠强杀」时，默认启用 **休眠冻结保活**：合盖前挂起哨兵代理并发送内核级 `SIGSTOP` 冻结 Claude 进程，唤醒等待网络与 Clash Verge 稳定并自动通过全量复检后再 `SIGCONT` 无缝解冻（草稿不丢、唤醒瞬间零发包）；退出 ClaudeGuard 时自动清理/解冻，绝不遗留假死进程。
 - **可选只读 Clash Verge (Mihomo) External Controller 拓扑监听**：
   - 在设置中填入本地只读控制地址（如 `http://127.0.0.1:9097`）后，仅通过只读 `GET /proxies` 感知代理组节点切换，第一时间触发紧急出口复验（不修改任何 Clash 配置）。
+- **Claude Code CLI 联合守护与代理锁自动同步（v2.2 新增）**：
+  - **零误杀精准识别**：覆盖 Anthropic 原生安装器（`~/.local/bin/claude` / `~/.local/share/claude/versions/*`）、Homebrew Cask（`claude-code`）以及 npm/bun 托管的 `@anthropic-ai/claude-code` 进程，绝不误杀 `zsh`/`grep` 或无关 `node` 进程；
+  - **终端 / Orca 自动无感接管**：空闲态以纯 C 内核遍历（CPU `< 0.1%`）自动发现 Claude Code CLI 启动；若代理环境安全则自动接管进入实时守护（支持与 Claude Desktop 联合守护，也支持单开 CLI 守护），若处于熔断锁定态、代理断连或环境变量冲突则秒级拦截强杀；
+  - **`~/.claude/settings.json` 无损代理锁同步 + 篡改监控**：完整保留 `hooks` 等已有配置，将大小写 `HTTP_PROXY`/`HTTPS_PROXY` 锁死为当前活跃预设端口，并通过 `DispatchSource` 实时监控代理锁变更，同时在体检中自动检测本机 Orca 是否未关闭 `claudeOAuthUsageEnabled` 后台轮询；
+  - **完整闭环保护**：CLI 同样纳入 `libproc` Socket 直连与越权端口白名单审计、25 秒上游出口 IP 复验、合盖休眠前自动切断，以及「安全退出」/「一键紧急熔断」。
 - **一键「安全退出 Claude Desktop」（v2.1 新增）**：
   - 区别于高危应急的「紧急熔断」，运行期点击 **「安全退出 Claude」** 会先保持本地哨兵代理畅通、发送标准 macOS 优雅退出信号让 Electron 正常保存会话与草稿，随后轮询等待最多 3 秒；
   - 若发现顽固残留的主进程或孤儿 `Claude Helper`，自动先 0ms 断闸再 `SIGKILL` 彻底清零，并按本次会话 `CLAUDEGUARD_SESSION` 印记一并清理派生的 MCP / Node 衍生子进程；
@@ -52,7 +57,7 @@ macOS 原生超轻量级菜单栏安全守护工具（Apple Silicon / Intel 通�
 ## 安装方式
 
 ### 方式 1：直接下载预编译通用包（推荐）
-前往 [GitHub Releases](https://github.com/tdgcdtd/ClaudeGuard/releases) 下载 `ClaudeGuard-v2.1.0-macOS-universal.zip`，解压后将 `ClaudeGuard.app` 拖入 `/Applications` 即可。
+前往 [GitHub Releases](https://github.com/tdgcdtd/ClaudeGuard/releases) 下载 `ClaudeGuard-v2.2.0-macOS-universal.zip`，解压后将 `ClaudeGuard.app` 拖入 `/Applications` 即可。
 > 因使用本地 ad-hoc 签名，首次打开若提示无法验证开发者，可在系统「隐私与安全性」中点击「仍要打开」，或执行：
 > `xattr -cr /Applications/ClaudeGuard.app`
 
@@ -116,7 +121,10 @@ rm -rf /Applications/ClaudeGuard.app && cp -R ./ClaudeGuard.app /Applications/
   "killClaudeOnChildLeak": false,
   "allowedLocalIpcPorts": [],
   "clashControllerUrl": "",
-  "clashControllerSecret": ""
+  "clashControllerSecret": "",
+  "guardClaudeCli": true,
+  "syncClaudeCliProxy": true,
+  "killCliOnSleep": true
 }
 ```
 

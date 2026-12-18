@@ -68,9 +68,13 @@ final class GuardCoordinator: ObservableObject {
         let currentConfig = config
         let activePreset = currentConfig.activePreset
         let bundleSnapshot = ProcessManager.snapshotRunningBundleIds()
-        let running = await Task.detached(priority: .utility) {
-            ProcessManager.findClaudeProcesses(claudeAppPath: currentConfig.claudeAppPath, bundleMap: bundleSnapshot)
+        let runningPair = await Task.detached(priority: .utility) { () -> ([ClaudeProcessInfo], [ClaudeCliProcessInfo]) in
+            let desktop = ProcessManager.findClaudeProcesses(claudeAppPath: currentConfig.claudeAppPath, bundleMap: bundleSnapshot)
+            let cli = currentConfig.guardClaudeCli ? ProcessManager.findClaudeCliProcesses(claudeAppPath: currentConfig.claudeAppPath) : []
+            return (desktop, cli)
         }.value
+        let running = runningPair.0
+        let runningCli = runningPair.1
 
         let mainProcs = running.filter(\.isMainProcess)
         let allMainsValid = !mainProcs.isEmpty && mainProcs.allSatisfy { proc in
@@ -83,10 +87,11 @@ final class GuardCoordinator: ObservableObject {
             )
         }
 
-        if allMainsValid {
+        if allMainsValid || (running.isEmpty && !runningCli.isEmpty) {
             let allowedPorts = Set([activePreset.proxyPort] + currentConfig.allowedLocalIpcPorts)
+            let allPids = running.map(\.pid) + runningCli.map(\.pid)
             let socketCheck = await Task.detached(priority: .utility) {
-                SocketAuditor.auditProcessesWithStatus(pids: running.map(\.pid), allowedLoopbackPorts: allowedPorts)
+                SocketAuditor.auditProcessesWithStatus(pids: allPids, allowedLoopbackPorts: allowedPorts)
             }.value
             if let leak = socketCheck.leaks.first {
                 triggerEmergencyKillSwitch(
@@ -111,13 +116,14 @@ final class GuardCoordinator: ObservableObject {
                     effectivePort: activePreset.proxyPort,
                     sentinelPort: nil,
                     sessionNonce: nil,
-                    controlledPidCount: running.count
+                    controlledPidCount: running.count,
+                    cliPidCount: runningCli.count
                 )
                 self.eventLogger.log(
                     level: .info,
                     presetName: activePreset.name,
-                    reason: "接管运行中的受控 Claude Desktop 进程",
-                    detail: "主进程数 \(mainProcs.count)，总进程 \(running.count)"
+                    reason: running.isEmpty ? "接管运行中的 Claude Code CLI 进程" : "接管运行中的受控 Claude 进程",
+                    detail: "Desktop 进程 \(running.count)，CLI 进程 \(runningCli.count)"
                 )
             } else {
                 triggerEmergencyKillSwitch(
@@ -138,7 +144,8 @@ final class GuardCoordinator: ObservableObject {
         effectivePort: Int,
         sentinelPort: Int?,
         sessionNonce: String?,
-        controlledPidCount: Int
+        controlledPidCount: Int,
+        cliPidCount: Int = 0
     ) {
         let now = Date()
         self.activeSentinelPort = sentinelPort
@@ -149,6 +156,7 @@ final class GuardCoordinator: ObservableObject {
             startedAt: now,
             presetId: preset.id,
             controlledPidCount: controlledPidCount,
+            cliPidCount: cliPidCount,
             ring2ChildCount: 0,
             sentinelPort: sentinelPort,
             lastIpVerifiedAt: now
@@ -196,13 +204,14 @@ final class GuardCoordinator: ObservableObject {
             }
         }
 
-        watchdog.onProcessCountUpdated = { [weak self] ring1Count, ring2Count in
+        watchdog.onProcessCountUpdated = { [weak self] ring1Count, cliCount, ring2Count in
             guard let self else { return }
-            if case .guarding(let startedAt, let presetId, _, _, let sentinelPort, let lastVerified) = self.phase {
+            if case .guarding(let startedAt, let presetId, _, _, _, let sentinelPort, let lastVerified) = self.phase {
                 self.phase = .guarding(
                     startedAt: startedAt,
                     presetId: presetId,
                     controlledPidCount: ring1Count,
+                    cliPidCount: cliCount,
                     ring2ChildCount: ring2Count,
                     sentinelPort: sentinelPort,
                     lastIpVerifiedAt: lastVerified
@@ -212,16 +221,21 @@ final class GuardCoordinator: ObservableObject {
 
         watchdog.onIpVerifiedUpdated = { [weak self] verifiedDate in
             guard let self else { return }
-            if case .guarding(let startedAt, let presetId, let pidCount, let childCount, let sentinelPort, _) = self.phase {
+            if case .guarding(let startedAt, let presetId, let pidCount, let cliCount, let childCount, let sentinelPort, _) = self.phase {
                 self.phase = .guarding(
                     startedAt: startedAt,
                     presetId: presetId,
                     controlledPidCount: pidCount,
+                    cliPidCount: cliCount,
                     ring2ChildCount: childCount,
                     sentinelPort: sentinelPort,
                     lastIpVerifiedAt: verifiedDate
                 )
             }
+        }
+
+        watchdog.onClaudeCliDetected = { [weak self] cliProcs in
+            self?.handleClaudeCliDetected(cliProcs)
         }
 
         watchdog.onDerivedChildLeakHandled = { [weak self] child, leak in
@@ -359,8 +373,8 @@ final class GuardCoordinator: ObservableObject {
             watchdog.isKillSwitchLocked = false
         }
 
-        let keepFrozenUI = phase.isFrozen
-        if !keepFrozenUI {
+        let keepActiveUI = phase.isFrozen || phase.isGuarding
+        if !keepActiveUI {
             phase = .checking
         }
         report = PreFlightReport.checking(presetId: preset.id)
@@ -384,7 +398,7 @@ final class GuardCoordinator: ObservableObject {
             self.report = finalReport
             self.portHealthList = ports
 
-            if self.phase.isGuarding || (self.phase.isLocked && !manualUnlock) || keepFrozenUI {
+            if self.phase.isGuarding || (self.phase.isLocked && !manualUnlock) || keepActiveUI {
                 return
             }
 
@@ -436,6 +450,139 @@ final class GuardCoordinator: ObservableObject {
         defer { isCheckingPorts = false }
         let health = await PreFlightChecker.probeAllPresetPorts(presets: config.presets)
         portHealthList = health
+    }
+
+    /// 一键无损同步 ~/.claude/settings.json 代理锁至当前活跃预设
+    func syncClaudeCliProxyNow() {
+        let preset = config.activePreset
+        do {
+            try ClaudeCliGuard.syncSettingsProxy(for: preset)
+            let url = ClaudeCliGuard.expectedHttpProxyUrl(for: preset)
+            statusErrorBanner = nil
+            statusNoticeBanner = "已同步 Claude Code CLI 代理锁至 \(preset.name) (\(url))"
+            eventLogger.log(
+                level: .info,
+                presetName: preset.name,
+                reason: "已同步 ~/.claude/settings.json 代理锁",
+                detail: "HTTP/HTTPS 代理锁定为 \(url)"
+            )
+            refreshRecentLogs()
+            if !phase.isGuarding && !phase.isLocked && !phase.isFrozen {
+                Task { await runPreFlightCheck(manualUnlock: false) }
+            }
+        } catch {
+            statusErrorBanner = "同步 ~/.claude/settings.json 失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 检测到终端或 Orca 启动了 Claude Code CLI：校验代理锁与网络环境，安全则自动接管守护，异常则秒级拦截强杀
+    private func handleClaudeCliDetected(_ cliProcs: [ClaudeCliProcessInfo]) {
+        guard !isBusyStopping, !isBusyLaunching else { return }
+        guard config.guardClaudeCli, !cliProcs.isEmpty else { return }
+        guard !phase.isGuarding else { return }
+
+        let currentConfig = config
+        let preset = currentConfig.activePreset
+
+        if phase.isLocked {
+            triggerEmergencyKillSwitch(
+                reason: "熔断锁定期间拦截到启动 Claude Code CLI",
+                detail: "检测到 CLI PID \(cliProcs.map { String($0.pid) }.joined(separator: ", "))，请先点击「重新体检」解锁"
+            )
+            return
+        }
+
+        // 检查进程环境变量是否存在冲突代理
+        for cli in cliProcs {
+            if let conflict = ProcessManager.conflictingCliProxyEnvironment(
+                environment: cli.environment,
+                expectedHost: preset.proxyHost,
+                expectedPort: preset.proxyPort
+            ) {
+                triggerEmergencyKillSwitch(
+                    reason: "拦截到代理冲突的 Claude Code CLI",
+                    detail: "CLI PID \(cli.pid) \(conflict)"
+                )
+                return
+            }
+        }
+
+        // 检查 ~/.claude/settings.json 是否已锁死（若进程 envp 本身未显式指定正确代理且 settings.json 未同步，零容忍拦截）
+        let settingsStatus = ClaudeCliGuard.inspectSettingsProxy(for: preset)
+        if !settingsStatus.isSynced {
+            let expectedUrl = ClaudeCliGuard.expectedHttpProxyUrl(for: preset)
+            let allHaveExplicitMatchingEnv = cliProcs.allSatisfy { cli in
+                let raw = cli.environment["https_proxy"] ?? cli.environment["HTTPS_PROXY"] ?? ""
+                return raw.trimmingCharacters(in: .whitespacesAndNewlines) == expectedUrl
+            }
+            if !allHaveExplicitMatchingEnv {
+                triggerEmergencyKillSwitch(
+                    reason: "拦截到未锁定静态代理的 Claude Code CLI",
+                    detail: "~/.claude/settings.json 未同步至 \(expectedUrl)，请先在 ClaudeGuard 点击「同步 CLI 代理」"
+                )
+                return
+            }
+        }
+
+        Task { [weak self] in
+            guard let self, !self.isBusyStopping, !self.phase.isGuarding, !self.phase.isLocked else { return }
+
+            let allowedPorts = Set([preset.proxyPort] + currentConfig.allowedLocalIpcPorts)
+            let socketAudit = await Task.detached(priority: .userInitiated) {
+                SocketAuditor.auditProcessesWithStatus(pids: cliProcs.map(\.pid), allowedLoopbackPorts: allowedPorts)
+            }.value
+            if let leak = socketAudit.leaks.first {
+                self.triggerEmergencyKillSwitch(
+                    reason: "接管 Claude Code CLI 时发现直连外网 Socket",
+                    detail: "CLI PID \(leak.pid) \(leak.proto) -> \(leak.remoteDisplay)"
+                )
+                return
+            }
+
+            let portProbe = await PreFlightChecker.probeLocalPort(host: preset.proxyHost, port: preset.proxyPort, timeoutSec: 1.5)
+            guard portProbe.alive else {
+                self.triggerEmergencyKillSwitch(
+                    reason: "Claude Code CLI 启动时本地代理 \(preset.proxyPort) 不可达",
+                    detail: portProbe.error ?? "Clash Verge 代理监听未开启"
+                )
+                return
+            }
+
+            let exitCheck = await PreFlightChecker.verifyUpstreamExit(
+                preset: preset,
+                blockedCountries: currentConfig.blockedCountries
+            )
+            switch exitCheck {
+            case .matched:
+                guard !self.phase.isLocked, !self.phase.isGuarding, !self.isBusyStopping else { return }
+                self.enterGuardingState(
+                    preset: preset,
+                    config: currentConfig,
+                    effectiveHost: preset.proxyHost,
+                    effectivePort: preset.proxyPort,
+                    sentinelPort: nil,
+                    sessionNonce: nil,
+                    controlledPidCount: 0,
+                    cliPidCount: cliProcs.count
+                )
+                self.eventLogger.log(
+                    level: .launch,
+                    presetName: preset.name,
+                    reason: "检测到 Claude Code CLI 启动，已自动接管实时守护",
+                    detail: "CLI PID: \(cliProcs.map { String($0.pid) }.joined(separator: ", ")) | 代理 \(preset.socks5Endpoint)"
+                )
+                self.eventLogger.sendNotification(
+                    title: "🛡️ ClaudeGuard 已自动守护 Claude Code CLI",
+                    body: "已锁定出口 \(preset.name) (:\(preset.proxyPort))，实时审计直连与出口漂移",
+                    playSound: false
+                )
+                self.refreshRecentLogs()
+            case .drifted(let reason, let detail):
+                self.triggerEmergencyKillSwitch(reason: "拦截 Claude Code CLI：\(reason)", detail: detail)
+            case .transientError(let err):
+                self.triggerEmergencyKillSwitch(reason: "拦截 Claude Code CLI：上游出口校验失败", detail: err)
+            }
+        }
     }
 
     func cleanResidualProcesses() {
@@ -553,9 +700,15 @@ final class GuardCoordinator: ObservableObject {
 
             config.lastLaunchedDesktopPresetId = preset.id
             saveConfigSilently()
+            if currentConfig.syncClaudeCliProxy {
+                try? ClaudeCliGuard.syncSettingsProxy(for: preset)
+            }
 
             let effHost = startedSentinelPort != nil ? "127.0.0.1" : preset.proxyHost
             let effPort = startedSentinelPort ?? preset.proxyPort
+            let currentCliCount = currentConfig.guardClaudeCli
+                ? ProcessManager.findClaudeCliProcesses(claudeAppPath: currentConfig.claudeAppPath).count
+                : 0
 
             enterGuardingState(
                 preset: preset,
@@ -564,7 +717,8 @@ final class GuardCoordinator: ObservableObject {
                 effectivePort: effPort,
                 sentinelPort: startedSentinelPort,
                 sessionNonce: sessionNonce,
-                controlledPidCount: launchedProcs.count
+                controlledPidCount: launchedProcs.count,
+                cliPidCount: currentCliCount
             )
 
             let modeDesc = startedSentinelPort.map { "哨兵 :\($0) → 上游 \(preset.socks5Endpoint)" } ?? "直连 \(preset.socks5Endpoint)"
@@ -611,6 +765,9 @@ final class GuardCoordinator: ObservableObject {
         let initialRing1Pids = ProcessManager.requestGracefulTerminationForClaude(
             claudeAppPath: currentConfig.claudeAppPath
         )
+        let initialCliPids = currentConfig.guardClaudeCli
+            ? ProcessManager.requestGracefulTerminationForClaudeCli(claudeAppPath: currentConfig.claudeAppPath)
+            : []
 
         Task { [weak self] in
             guard let self else { return }
@@ -619,6 +776,8 @@ final class GuardCoordinator: ObservableObject {
             let quitReport = await self.waitAndCleanupForSafeQuit(
                 claudeAppPath: currentConfig.claudeAppPath,
                 initialRing1Pids: initialRing1Pids,
+                initialCliPids: initialCliPids,
+                guardCli: currentConfig.guardClaudeCli,
                 sessionNonce: sessionNonce,
                 auditDerivedChildren: currentConfig.auditDerivedChildProcesses
             )
@@ -630,18 +789,24 @@ final class GuardCoordinator: ObservableObject {
 
             let reason: String
             let detailParts: [String] = [
-                "初始进程 \(quitReport.initialRing1Pids.count)",
+                "Desktop 初始 \(quitReport.initialRing1Pids.count)",
+                quitReport.initialCliPids.isEmpty ? nil : "CLI 初始 \(quitReport.initialCliPids.count)",
                 "优雅退出 \(quitReport.gracefullyExitedCount)",
-                quitReport.forceKilledRing1Pids.isEmpty ? nil : "强制清理残留 \(quitReport.forceKilledRing1Pids.count) (\(quitReport.forceKilledRing1Pids.map(String.init).joined(separator: ",")))",
-                quitReport.cleanedRing2Pids.isEmpty ? nil : "清理衍生子进程 \(quitReport.cleanedRing2Pids.count) (\(quitReport.cleanedRing2Pids.map(String.init).joined(separator: ",")))",
-                "剩余 \(quitReport.remainingRing1Pids.count)"
+                quitReport.forceKilledRing1Pids.isEmpty ? nil : "强清 Desktop 残留 \(quitReport.forceKilledRing1Pids.count)",
+                quitReport.forceKilledCliPids.isEmpty ? nil : "强清 CLI 残留 \(quitReport.forceKilledCliPids.count)",
+                quitReport.cleanedRing2Pids.isEmpty ? nil : "清理衍生子进程 \(quitReport.cleanedRing2Pids.count)",
+                "剩余 \(quitReport.remainingRing1Pids.count + quitReport.remainingCliPids.count)"
             ].compactMap { $0 }
 
+            let targetLabel = (!quitReport.initialRing1Pids.isEmpty && !quitReport.initialCliPids.isEmpty)
+                ? "Claude Desktop 与 CLI"
+                : (!quitReport.initialCliPids.isEmpty ? "Claude Code CLI" : "Claude Desktop")
+
             if quitReport.isCompletelyClean {
-                if quitReport.forceKilledRing1Pids.isEmpty && quitReport.cleanedRing2Pids.isEmpty {
-                    reason = "安全退出 Claude Desktop 完成（全部优雅退出，0 进程残留）"
+                if quitReport.forceKilledRing1Pids.isEmpty && quitReport.forceKilledCliPids.isEmpty && quitReport.cleanedRing2Pids.isEmpty {
+                    reason = "安全退出 \(targetLabel) 完成（全部优雅退出，0 进程残留）"
                 } else {
-                    reason = "安全退出 Claude Desktop 完成（已自动清零残留进程）"
+                    reason = "安全退出 \(targetLabel) 完成（已自动清零残留进程）"
                 }
             } else {
                 reason = "安全退出后仍检测到残留 Claude 进程"
@@ -658,20 +823,22 @@ final class GuardCoordinator: ObservableObject {
             await self.runPreFlightCheck(manualUnlock: false)
 
             if quitReport.isCompletelyClean {
-                var summary = "已安全退出 Claude Desktop，确认 0 进程残留"
-                if !quitReport.forceKilledRing1Pids.isEmpty || !quitReport.cleanedRing2Pids.isEmpty {
+                var summary = "已安全退出 \(targetLabel)，确认 0 进程残留"
+                let forceCount = quitReport.forceKilledRing1Pids.count + quitReport.forceKilledCliPids.count
+                if forceCount > 0 || !quitReport.cleanedRing2Pids.isEmpty {
                     var extras: [String] = []
-                    if !quitReport.forceKilledRing1Pids.isEmpty {
-                        extras.append("自动清理 \(quitReport.forceKilledRing1Pids.count) 个残留进程")
+                    if forceCount > 0 {
+                        extras.append("自动清理 \(forceCount) 个残留进程")
                     }
                     if !quitReport.cleanedRing2Pids.isEmpty {
                         extras.append("清理 \(quitReport.cleanedRing2Pids.count) 个衍生子进程")
                     }
-                    summary = "已安全退出 Claude Desktop（\(extras.joined(separator: "，"))），确认 0 残留"
+                    summary = "已安全退出 \(targetLabel)（\(extras.joined(separator: "，"))），确认 0 残留"
                 }
                 self.statusNoticeBanner = summary
             } else {
-                self.statusErrorBanner = "仍有 \(quitReport.remainingRing1Pids.count) 个残留进程未能退出（PID: \(quitReport.remainingRing1Pids.map(String.init).joined(separator: ", "))），请点击一键清理"
+                let remPids = (quitReport.remainingRing1Pids + quitReport.remainingCliPids).map(String.init).joined(separator: ", ")
+                self.statusErrorBanner = "仍有残留进程未能退出（PID: \(remPids)），请点击一键清理"
             }
         }
     }
@@ -679,33 +846,44 @@ final class GuardCoordinator: ObservableObject {
     private func waitAndCleanupForSafeQuit(
         claudeAppPath: String,
         initialRing1Pids: [pid_t],
+        initialCliPids: [pid_t],
+        guardCli: Bool,
         sessionNonce: String?,
         auditDerivedChildren: Bool
     ) async -> SafeQuitReport {
-        // 阶段 1：最多优雅等待 3.0 秒（每 150ms 核查一次 Ring 1 进程）
+        // 阶段 1：最多优雅等待 3.0 秒（每 150ms 核查一次 Desktop 与 CLI 进程）
         let deadline = Date().addingTimeInterval(3.0)
-        var stubborn: [ClaudeProcessInfo] = []
+        var stubbornDesktop: [ClaudeProcessInfo] = []
+        var stubbornCli: [ClaudeCliProcessInfo] = []
         while Date() < deadline {
             if phase.isLocked { break }
             let bundleSnapshot = ProcessManager.snapshotRunningBundleIds()
-            let remaining = await Task.detached(priority: .userInitiated) {
-                ProcessManager.findClaudeProcesses(claudeAppPath: claudeAppPath, bundleMap: bundleSnapshot)
+            let pair = await Task.detached(priority: .userInitiated) { () -> ([ClaudeProcessInfo], [ClaudeCliProcessInfo]) in
+                let d = ProcessManager.findClaudeProcesses(claudeAppPath: claudeAppPath, bundleMap: bundleSnapshot)
+                let c = guardCli ? ProcessManager.findClaudeCliProcesses(claudeAppPath: claudeAppPath) : []
+                return (d, c)
             }.value
-            stubborn = remaining
-            if remaining.isEmpty {
+            stubbornDesktop = pair.0
+            stubbornCli = pair.1
+            if stubbornDesktop.isEmpty && stubbornCli.isEmpty {
                 break
             }
             try? await Task.sleep(nanoseconds: 150_000_000)
         }
 
-        // 阶段 2：若 3 秒后仍有顽固残留，先 0ms 物理断哨兵闸门，再强制清零所有 Ring 1 进程
+        // 阶段 2：若 3 秒后仍有顽固残留，先 0ms 物理断哨兵闸门，再强制清零所有残留进程
         var forceKilledRing1: [pid_t] = []
-        if !stubborn.isEmpty && !phase.isLocked {
+        var forceKilledCli: [pid_t] = []
+        if (!stubbornDesktop.isEmpty || !stubbornCli.isEmpty) && !phase.isLocked {
             sentinelProxy.shutGateImmediately()
             let bundleSnapshot = ProcessManager.snapshotRunningBundleIds()
-            forceKilledRing1 = await Task.detached(priority: .userInitiated) {
-                ProcessManager.killAllClaudeImmediately(claudeAppPath: claudeAppPath, bundleMap: bundleSnapshot)
+            let killPair = await Task.detached(priority: .userInitiated) { () -> ([pid_t], [pid_t]) in
+                let d = stubbornDesktop.isEmpty ? [] : ProcessManager.killAllClaudeImmediately(claudeAppPath: claudeAppPath, bundleMap: bundleSnapshot)
+                let c = stubbornCli.isEmpty ? [] : ProcessManager.killAllClaudeCliImmediately(claudeAppPath: claudeAppPath)
+                return (d, c)
             }.value
+            forceKilledRing1 = killPair.0
+            forceKilledCli = killPair.1
         }
 
         // 阶段 3：清理带有本次 CLAUDEGUARD_SESSION 印记的 Ring 2 衍生子进程（如 MCP / Node）
@@ -720,20 +898,25 @@ final class GuardCoordinator: ObservableObject {
 
         // 阶段 4：最终复核确认 0 残留
         let finalBundle = ProcessManager.snapshotRunningBundleIds()
-        let finalRemaining = await Task.detached(priority: .userInitiated) {
-            ProcessManager.findClaudeProcesses(claudeAppPath: claudeAppPath, bundleMap: finalBundle)
+        let finalPair = await Task.detached(priority: .userInitiated) { () -> ([ClaudeProcessInfo], [ClaudeCliProcessInfo]) in
+            let d = ProcessManager.findClaudeProcesses(claudeAppPath: claudeAppPath, bundleMap: finalBundle)
+            let c = guardCli ? ProcessManager.findClaudeCliProcesses(claudeAppPath: claudeAppPath) : []
+            return (d, c)
         }.value
 
-        let forceKilledSet = Set(forceKilledRing1)
-        let remainingSet = Set(finalRemaining.map(\.pid))
-        let gracefullyExited = initialRing1Pids.filter { !forceKilledSet.contains($0) && !remainingSet.contains($0) }.count
+        let forceSet = Set(forceKilledRing1 + forceKilledCli)
+        let remSet = Set(finalPair.0.map(\.pid) + finalPair.1.map(\.pid))
+        let gracefullyExited = (initialRing1Pids + initialCliPids).filter { !forceSet.contains($0) && !remSet.contains($0) }.count
 
         return SafeQuitReport(
             initialRing1Pids: initialRing1Pids,
+            initialCliPids: initialCliPids,
             gracefullyExitedCount: gracefullyExited,
             forceKilledRing1Pids: forceKilledRing1,
+            forceKilledCliPids: forceKilledCli,
             cleanedRing2Pids: cleanedRing2,
-            remainingRing1Pids: finalRemaining.map(\.pid).sorted()
+            remainingRing1Pids: finalPair.0.map(\.pid).sorted(),
+            remainingCliPids: finalPair.1.map(\.pid).sorted()
         )
     }
 
@@ -762,8 +945,16 @@ final class GuardCoordinator: ObservableObject {
             frozenPids = []
         }
 
-        let killed = ProcessManager.killAllClaudeImmediately(claudeAppPath: appPath, bundleMap: bundleSnapshot)
-        let pidSummary = killed.isEmpty ? "无存活进程" : "已强杀 PID: \(killed.map(String.init).joined(separator: ", "))"
+        let killedDesktop = ProcessManager.killAllClaudeImmediately(claudeAppPath: appPath, bundleMap: bundleSnapshot)
+        let killedCli = config.guardClaudeCli ? ProcessManager.killAllClaudeCliImmediately(claudeAppPath: appPath) : []
+        var pidParts: [String] = []
+        if !killedDesktop.isEmpty {
+            pidParts.append("Desktop PID: \(killedDesktop.map(String.init).joined(separator: ", "))")
+        }
+        if !killedCli.isEmpty {
+            pidParts.append("CLI PID: \(killedCli.map(String.init).joined(separator: ", "))")
+        }
+        let pidSummary = pidParts.isEmpty ? "无存活进程" : "已强杀 \(pidParts.joined(separator: " & "))"
         let fullDetail = detail.isEmpty ? pidSummary : "\(detail) | \(pidSummary)"
 
         // P0 修复：同步重置旧体检报告，杜绝旧 canPassGate 残留绕过熔断锁
@@ -825,6 +1016,19 @@ final class GuardCoordinator: ObservableObject {
                     presetName: currentConfig.activePreset.name,
                     reason: "系统即将休眠，已 SIGSTOP 冻结 Claude Desktop 保活防泄露",
                     detail: "冻结 PID: \(frozen.map(String.init).joined(separator: ", "))"
+                )
+                refreshRecentLogs()
+            }
+        }
+
+        if currentConfig.guardClaudeCli && currentConfig.killCliOnSleep {
+            let cliKilled = ProcessManager.killAllClaudeCliImmediately(claudeAppPath: currentConfig.claudeAppPath)
+            if !cliKilled.isEmpty {
+                eventLogger.log(
+                    level: .sleepGuard,
+                    presetName: currentConfig.activePreset.name,
+                    reason: "系统即将休眠，已切断 Claude Code CLI 进程",
+                    detail: "CLI PID: \(cliKilled.map(String.init).joined(separator: ", "))"
                 )
                 refreshRecentLogs()
             }
@@ -951,13 +1155,15 @@ final class GuardCoordinator: ObservableObject {
         stopAllActiveGuards()
 
         if killRunningClaude {
-            let killed = ProcessManager.killAllClaudeImmediately(claudeAppPath: config.claudeAppPath)
+            let killedDesktop = ProcessManager.killAllClaudeImmediately(claudeAppPath: config.claudeAppPath)
+            let killedCli = config.guardClaudeCli ? ProcessManager.killAllClaudeCliImmediately(claudeAppPath: config.claudeAppPath) : []
             frozenPids = []
+            let allKilled = killedDesktop + killedCli
             eventLogger.log(
                 level: .killSwitch,
                 presetName: config.activePreset.name,
                 reason: "用户选择「立即熔断并退出」",
-                detail: killed.isEmpty ? "无存活进程" : "已强杀 PID: \(killed.map(String.init).joined(separator: ", "))"
+                detail: allKilled.isEmpty ? "无存活进程" : "已强杀 PID: \(allKilled.map(String.init).joined(separator: ", "))"
             )
         } else if !frozenPids.isEmpty {
             // 退出守护但不强杀时必须解冻 SIGSTOP 进程，避免留下永久假死僵尸窗口
@@ -972,13 +1178,18 @@ final class GuardCoordinator: ObservableObject {
         killDesktopOnSleep: Bool? = nil,
         killDonutOnSleep: Bool? = nil,
         guardRogueLaunch: Bool? = nil,
-        freezeDesktopOnSleep: Bool? = nil
+        freezeDesktopOnSleep: Bool? = nil,
+        guardClaudeCli: Bool? = nil
     ) {
         if let v = killDesktopOnSleep { config.killDesktopOnSleep = v }
         if let v = killDonutOnSleep { config.killDonutOnSleep = v }
         if let v = guardRogueLaunch { config.guardRogueLaunch = v }
         if let v = freezeDesktopOnSleep { config.freezeDesktopOnSleep = v }
+        if let v = guardClaudeCli { config.guardClaudeCli = v }
         saveConfigSilently()
+        if guardClaudeCli != nil && !phase.isGuarding && !phase.isLocked && !phase.isFrozen {
+            Task { await runPreFlightCheck(manualUnlock: false) }
+        }
     }
 
     func setLoginItem(_ enabled: Bool) {
@@ -998,6 +1209,11 @@ final class GuardCoordinator: ObservableObject {
         config = sanitized
         hasCorruptConfigOnDisk = false
         saveConfigSilently(forceSave: true)
+
+        // 若未发生未确认的跨区预设切换且开启了 CLI 自动同步，自动同步 ~/.claude/settings.json
+        if sanitized.syncClaudeCliProxy && !sanitized.requiresCrossRegionConfirmation(for: sanitized.activePreset.id) {
+            try? ClaudeCliGuard.syncSettingsProxy(for: sanitized.activePreset)
+        }
 
         if wasGuarding {
             let newPreset = sanitized.activePreset

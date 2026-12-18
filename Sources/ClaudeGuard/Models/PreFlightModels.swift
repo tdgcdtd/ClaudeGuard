@@ -44,6 +44,7 @@ struct PreFlightItemResult: Identifiable, Equatable, Sendable {
     var latencyMs: Int?
     var hasResidualClaudeProcess: Bool
     var hasAliveControlledClaude: Bool = false
+    var needsCliProxySync: Bool = false
     var checkedAt: Date?
 
     var id: Int { kind.rawValue }

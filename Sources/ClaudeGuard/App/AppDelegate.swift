@@ -208,10 +208,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             let isFrozen = coordinator.phase.isFrozen
             let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.messageText = isFrozen ? "当前有已冻结的 Claude Desktop 进程" : "当前正在守护 Claude Desktop"
+            alert.messageText = isFrozen ? "当前有已冻结的 Claude Desktop 进程" : "当前正在守护 Claude (Desktop / CLI)"
             alert.informativeText = isFrozen
                 ? "退出 ClaudeGuard 时，若不强杀，系统会自动解冻 Claude Desktop 且不再继续监控其网络代理。建议直接强杀后退出。"
-                : "退出 ClaudeGuard 后，内置哨兵代理将停止，且无法继续监控 Claude Desktop 的代理与直连泄露。建议先熔断 Claude Desktop 再退出。"
+                : "退出 ClaudeGuard 后，内置哨兵代理将停止，且无法继续监控 Claude Desktop 与 Claude Code CLI 的代理与直连泄露。建议先熔断再退出。"
             alert.addButton(withTitle: "立即熔断并退出")
             alert.addButton(withTitle: isFrozen ? "解冻并退出 ClaudeGuard" : "仅退出 ClaudeGuard")
             alert.addButton(withTitle: "取消")

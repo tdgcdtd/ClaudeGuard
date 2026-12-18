@@ -712,34 +712,90 @@ enum PreFlightChecker {
                 latencyMs: nil,
                 hasResidualClaudeProcess: true,
                 hasAliveControlledClaude: false,
+                needsCliProxySync: false,
                 checkedAt: Date()
             )
         }
 
-        if !tzMatches {
-            let status: CheckStatus = preset.strictTimezoneCheck ? .failed : .warning
+        // 检查 Claude Code CLI 代理锁与 Orca 后台轮询状态
+        var cliNeedsSync = false
+        var cliWarningPart: String?
+        var cliDetailParts: [String] = []
+        if config.guardClaudeCli {
+            let cliStatus = ClaudeCliGuard.inspectSettingsProxy(for: preset)
+            switch cliStatus {
+            case .synced(let url):
+                cliDetailParts.append("CLI 代理已锁 (\(url))")
+            case .mismatched(let actual, let expected):
+                cliNeedsSync = true
+                cliWarningPart = "CLI 代理未同步"
+                cliDetailParts.append("~/.claude/settings.json 代理为 \(actual ?? "未配置")，期望 \(expected)")
+            case .missingFile(let expected):
+                if config.syncClaudeCliProxy {
+                    cliNeedsSync = true
+                    cliWarningPart = "CLI 代理未初始化"
+                    cliDetailParts.append("尚未生成 ~/.claude/settings.json（建议同步锁死 \(expected)）")
+                }
+            case .unreadable(let err):
+                cliNeedsSync = true
+                cliWarningPart = "CLI 配置解析异常"
+                cliDetailParts.append("~/.claude/settings.json 读取失败：\(err)")
+            }
+
+            if let orcaFile = ClaudeCliGuard.detectOrcaUnsafePollingFile() {
+                let note = "Orca 后台 Claude 额度轮询未关闭（请到 Orca 设置关闭防偷连）"
+                cliWarningPart = cliWarningPart.map { "\($0) · Orca 轮询未关" } ?? "Orca 后台轮询未关闭"
+                cliDetailParts.append("\(note) @ \(orcaFile)")
+            }
+        }
+
+        if !tzMatches && preset.strictTimezoneCheck {
             return PreFlightItemResult(
                 kind: .processAndTimezone,
-                status: status,
+                status: .failed,
                 summary: "时区不同: \(currentTz)（期望 \(expectedTz)）",
-                detail: preset.strictTimezoneCheck
-                    ? "已开启严格时区校验，请将系统时区调整为 \(expectedTz)"
-                    : "进程干净；系统时区与目标 \(expectedTz) 不一致（非阻断提醒）",
+                detail: "已开启严格时区校验，请将系统时区调整为 \(expectedTz)",
                 latencyMs: nil,
                 hasResidualClaudeProcess: false,
                 hasAliveControlledClaude: hasAliveControlled,
+                needsCliProxySync: cliNeedsSync,
                 checkedAt: Date()
             )
         }
 
+        if !tzMatches || cliWarningPart != nil {
+            var warnSummaries: [String] = []
+            if !tzMatches {
+                warnSummaries.append("时区不同: \(currentTz)（期望 \(expectedTz)）")
+            }
+            if let cliWarn = cliWarningPart {
+                warnSummaries.append(cliWarn)
+            }
+            let tzDetail = tzMatches ? "时区一致 (\(currentTz))" : "系统时区与目标 \(expectedTz) 不一致（非阻断提醒）"
+            let combinedDetail = ([tzDetail] + cliDetailParts).joined(separator: " | ")
+            return PreFlightItemResult(
+                kind: .processAndTimezone,
+                status: .warning,
+                summary: warnSummaries.joined(separator: " · "),
+                detail: combinedDetail,
+                latencyMs: nil,
+                hasResidualClaudeProcess: false,
+                hasAliveControlledClaude: hasAliveControlled,
+                needsCliProxySync: cliNeedsSync,
+                checkedAt: Date()
+            )
+        }
+
+        let cliSuffix = config.guardClaudeCli ? " · CLI 代理已锁" : ""
         return PreFlightItemResult(
             kind: .processAndTimezone,
             status: .passed,
-            summary: "\(processMsg) · 时区 \(currentTz)",
-            detail: "无未代理残留进程，时区一致",
+            summary: "\(processMsg) · 时区 \(currentTz)\(cliSuffix)",
+            detail: cliDetailParts.isEmpty ? "无未代理残留进程，时区一致" : "无未代理残留进程，时区一致 | \(cliDetailParts.joined(separator: " | "))",
             latencyMs: nil,
             hasResidualClaudeProcess: false,
             hasAliveControlledClaude: hasAliveControlled,
+            needsCliProxySync: false,
             checkedAt: Date()
         )
     }

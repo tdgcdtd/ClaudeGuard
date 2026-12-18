@@ -76,14 +76,22 @@ struct StatusPopoverView: View {
             return ("exclamationmark.shield.fill", "核心安全已通过（含非阻断提醒）", warn, .orange)
         case .blockedPreFlight(let reason):
             return ("xmark.shield.fill", "环境异常，已禁止启动", reason, .red)
-        case .guarding(_, let presetId, let pidCount, let childCount, let sentinelPort, _):
+        case .guarding(_, let presetId, let pidCount, let cliCount, let childCount, let sentinelPort, _):
             let presetName = coordinator.config.preset(for: presetId)?.name ?? presetId
-            let childSuffix = childCount > 0 ? " + \(childCount) 衍生子进程" : ""
+            let targetDesc: String
+            if pidCount > 0 && cliCount > 0 {
+                targetDesc = "桌面 \(pidCount) · CLI \(cliCount)"
+            } else if cliCount > 0 {
+                targetDesc = "Claude Code CLI · \(cliCount) 进程"
+            } else {
+                targetDesc = "托管 \(pidCount) 进程"
+            }
+            let childSuffix = childCount > 0 ? " + \(childCount) 子进程" : ""
             let sentinelSuffix = sentinelPort.map { " · 哨兵 :\($0)" } ?? ""
             return (
                 "lock.shield.fill",
                 "安全 · 守护中（\(presetName)）",
-                "三层实时监控运行中 · 托管 \(pidCount) 进程\(childSuffix)\(sentinelSuffix)",
+                "实时防泄露监控中 · \(targetDesc)\(childSuffix)\(sentinelSuffix)",
                 .green
             )
         case .frozenOnWake(let presetId, let frozenPids, let reason):
@@ -216,6 +224,13 @@ struct StatusPopoverView: View {
                                 .controlSize(.mini)
                                 .buttonStyle(.borderedProminent)
                                 .tint(.red)
+                            } else if item.needsCliProxySync && !coordinator.phase.isGuarding && !coordinator.phase.isFrozen {
+                                Button("同步 CLI 代理") {
+                                    coordinator.syncClaudeCliProxyNow()
+                                }
+                                .controlSize(.mini)
+                                .buttonStyle(.borderedProminent)
+                                .tint(.orange)
                             }
                         }
 
@@ -306,9 +321,10 @@ struct StatusPopoverView: View {
 
     @ViewBuilder
     private var actionSection: some View {
-        if case .guarding(let startedAt, _, let pidCount, let childCount, let sentinelPort, let lastIpVerifiedAt) = coordinator.phase {
+        if case .guarding(let startedAt, _, let pidCount, let cliCount, let childCount, let sentinelPort, let lastIpVerifiedAt) = coordinator.phase {
             VStack(spacing: 8) {
                 HStack(spacing: 8) {
+                    let quitLabel = (pidCount == 0 && cliCount > 0) ? "安全退出 CLI" : (cliCount > 0 ? "安全退出 Desktop+CLI" : "安全退出 Claude")
                     Button {
                         coordinator.requestSafeQuitClaude()
                     } label: {
@@ -318,7 +334,7 @@ struct StatusPopoverView: View {
                             } else {
                                 Image(systemName: "power.circle.fill")
                             }
-                            Text(coordinator.isBusyStopping ? "安全退出并核查残留..." : "安全退出 Claude")
+                            Text(coordinator.isBusyStopping ? "安全退出并核查残留..." : quitLabel)
                                 .fontWeight(.semibold)
                         }
                         .frame(maxWidth: .infinity)
@@ -328,12 +344,12 @@ struct StatusPopoverView: View {
                     .tint(.blue)
                     .controlSize(.large)
                     .disabled(coordinator.isBusyStopping)
-                    .help("先发送正常退出信号保存会话与草稿，3 秒内自动清理任何残留 Helper 与衍生子进程，不进入熔断锁定态")
+                    .help("先发送正常退出信号保存会话与草稿，3 秒内自动清理任何残留 Helper、CLI 与衍生子进程，不进入熔断锁定态")
 
                     Button {
                         coordinator.triggerEmergencyKillSwitch(
                             reason: "用户手动触发一键紧急熔断",
-                            detail: "主动强杀所有受控 Claude Desktop 进程"
+                            detail: "主动强杀所有受控 Claude Desktop 与 CLI 进程"
                         )
                     } label: {
                         HStack(spacing: 4) {
@@ -349,16 +365,39 @@ struct StatusPopoverView: View {
                     .help("0ms 物理断闸并立即 SIGKILL 强杀所有受控进程，进入熔断锁定态")
                 }
 
+                if pidCount == 0 && cliCount > 0 {
+                    Button {
+                        coordinator.requestSafeLaunch()
+                    } label: {
+                        HStack(spacing: 5) {
+                            if coordinator.isBusyLaunching {
+                                ProgressView().scaleEffect(0.6)
+                            } else {
+                                Image(systemName: "play.shield.fill")
+                            }
+                            Text(coordinator.isBusyLaunching ? "安全启动 Desktop 中..." : "同时安全启动 Claude Desktop")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(coordinator.isBusyLaunching || coordinator.isBusyStopping)
+                }
+
                 TimelineView(.periodic(from: .now, by: 1.0)) { context in
                     let elapsed = max(0, Int(context.date.timeIntervalSince(startedAt)))
                     let durationText = formatDuration(elapsed)
                     let ipTimeText = lastIpVerifiedAt.map { Self.timeFormatter.string(from: $0) } ?? "等待复验"
                     let childText = childCount > 0 ? "+\(childCount)子" : ""
                     let sentinelText = sentinelPort.map { " · :\($0)" } ?? ""
+                    let procSummary = cliCount > 0
+                        ? (pidCount > 0 ? "桌\(pidCount)/CLI\(cliCount)\(childText)" : "CLI \(cliCount)\(childText)")
+                        : "进程 \(pidCount)\(childText)"
                     HStack {
                         Text("已守护 \(durationText)")
                         Text("·")
-                        Text("进程 \(pidCount)\(childText)\(sentinelText)")
+                        Text("\(procSummary)\(sentinelText)")
                         Spacer()
                         Text("出口复验: \(ipTimeText)")
                     }
@@ -472,6 +511,12 @@ struct StatusPopoverView: View {
             Toggle("合盖休眠前同时关闭 Donut Browser", isOn: Binding(
                 get: { coordinator.config.killDonutOnSleep },
                 set: { coordinator.updateToggle(killDonutOnSleep: $0) }
+            ))
+            .font(.system(size: 11.5))
+
+            Toggle("自动守护 Claude Code CLI（终端 / Orca 直连防泄露）", isOn: Binding(
+                get: { coordinator.config.guardClaudeCli },
+                set: { coordinator.updateToggle(guardClaudeCli: $0) }
             ))
             .font(.system(size: 11.5))
 

@@ -21,16 +21,28 @@ struct DerivedChildProcessInfo: Equatable, Sendable {
     var matchedBySessionStamp: Bool
 }
 
+struct ClaudeCliProcessInfo: Equatable, Sendable {
+    var pid: pid_t
+    var executablePath: String
+    var arguments: [String]
+    var environment: [String: String]
+    var isNodeHosted: Bool
+    var startTimeSec: Int64
+}
+
 struct SafeQuitReport: Equatable, Sendable {
     var initialRing1Pids: [pid_t]
+    var initialCliPids: [pid_t] = []
     var gracefullyExitedCount: Int
     var forceKilledRing1Pids: [pid_t]
+    var forceKilledCliPids: [pid_t] = []
     var cleanedRing2Pids: [pid_t]
     var remainingRing1Pids: [pid_t]
+    var remainingCliPids: [pid_t] = []
 
-    var isCompletelyClean: Bool { remainingRing1Pids.isEmpty }
+    var isCompletelyClean: Bool { remainingRing1Pids.isEmpty && remainingCliPids.isEmpty }
     var totalAffectedCount: Int {
-        Set(initialRing1Pids + forceKilledRing1Pids + cleanedRing2Pids).count
+        Set(initialRing1Pids + initialCliPids + forceKilledRing1Pids + forceKilledCliPids + cleanedRing2Pids).count
     }
 }
 
@@ -164,6 +176,103 @@ enum ProcessManager {
             return true
         }
         return false
+    }
+
+    /// 精准识别 Claude Code CLI 进程（严守防误杀红线：绝不匹配 zsh/grep/vim/ClaudeGuard/Claude.app 或无关 node 进程）
+    static func isTargetClaudeCliProcess(
+        pid: pid_t,
+        executablePath: String,
+        arguments: [String],
+        claudeAppPath: String = "/Applications/Claude.app",
+        selfPid: pid_t = ProcessInfo.processInfo.processIdentifier
+    ) -> Bool {
+        guard pid > 1, pid != selfPid else { return false }
+        let trimmedPath = executablePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPath.isEmpty else { return false }
+
+        if trimmedPath.hasSuffix("/ClaudeGuard") || trimmedPath.contains("/ClaudeGuard.app/") {
+            return false
+        }
+        if isTargetClaudeProcess(
+            pid: pid,
+            executablePath: trimmedPath,
+            bundleIdentifier: nil,
+            claudeAppPath: claudeAppPath,
+            selfPid: selfPid
+        ) {
+            return false
+        }
+
+        let fileName = URL(fileURLWithPath: trimmedPath).lastPathComponent
+        let resolvedPath = URL(fileURLWithPath: trimmedPath).resolvingSymlinksInPath().path
+
+        // 形态 A：Anthropic 原生安装器（~/.local/share/claude/versions/<ver> 或 ~/.local/bin/claude）或 Homebrew Cask
+        if trimmedPath.contains("/.local/share/claude/versions/")
+            || resolvedPath.contains("/.local/share/claude/versions/")
+            || trimmedPath.contains("/Caskroom/claude-code/")
+            || resolvedPath.contains("/Caskroom/claude-code/") {
+            return true
+        }
+        if fileName == "claude" {
+            let allowedNativeRoots = [
+                "/.local/bin/",
+                "/.claude/local/",
+                "/opt/homebrew/",
+                "/usr/local/"
+            ]
+            if allowedNativeRoots.contains(where: { trimmedPath.contains($0) || resolvedPath.contains($0) }) {
+                return true
+            }
+        }
+
+        // 形态 B：npm / bun 全局安装的 @anthropic-ai/claude-code（必须精确命中脚本路径）
+        if fileName == "node" || fileName == "bun" {
+            let scriptCandidate = arguments.dropFirst().first { arg in
+                !arg.isEmpty && !arg.hasPrefix("-")
+            }
+            if let script = scriptCandidate {
+                let normalizedScript = script.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedScript = URL(fileURLWithPath: normalizedScript).resolvingSymlinksInPath().path
+                let exactSuffixes = [
+                    "/bin/claude",
+                    "/@anthropic-ai/claude-code/cli.js",
+                    "/@anthropic-ai/claude-code/bin/claude",
+                    "/.claude/local/node_modules/.bin/claude"
+                ]
+                if exactSuffixes.contains(where: { normalizedScript.hasSuffix($0) || resolvedScript.hasSuffix($0) }) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// 检查 CLI 进程环境变量是否显式指向了与当前活跃预设冲突的代理端口（如 Clash 7897 或跨区端口）
+    static func conflictingCliProxyEnvironment(
+        environment: [String: String],
+        expectedHost: String,
+        expectedPort: Int
+    ) -> String? {
+        let keys = ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"]
+        for key in keys {
+            guard let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else {
+                continue
+            }
+            guard let url = URL(string: raw),
+                  let host = url.host?.lowercased(),
+                  let port = url.port else {
+                return "\(key)=\(raw)（格式异常）"
+            }
+            let normalizedExpectedHost = expectedHost.lowercased()
+            let hostMatches = (host == normalizedExpectedHost)
+                || (normalizedExpectedHost == "127.0.0.1" && (host == "localhost" || host == "::1"))
+            if !hostMatches || port != expectedPort {
+                return "\(key)=\(raw)（期望 \(expectedHost):\(expectedPort)）"
+            }
+        }
+        return nil
     }
 
     static func parseKernProcArgs2(_ data: Data) -> [String] {
@@ -418,17 +527,89 @@ enum ProcessManager {
         return results
     }
 
-    /// 枚举 Ring 2 派生子进程（MCP Server / Cowork / 工具进程）：
+    /// 极轻量枚举运行中的 Claude Code CLI 进程（复写单块栈缓冲区 + 零堆分配路径剪枝，空闲巡检 CPU < 0.1%）
+    static func findClaudeCliProcesses(
+        claudeAppPath: String = "/Applications/Claude.app"
+    ) -> [ClaudeCliProcessInfo] {
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        let myUid = getuid()
+        var results: [ClaudeCliProcessInfo] = []
+        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        let bufSize = UInt32(pathBuf.count)
+
+        for pid in allProcessIds() where pid > 1 && pid != selfPid {
+            let length = pathBuf.withUnsafeMutableBufferPointer { ptr -> Int32 in
+                proc_pidpath(pid, ptr.baseAddress, bufSize)
+            }
+            guard length > 0 else { continue }
+
+            // 零分配 C 层快速过滤：仅放行尾部为 /claude、/node、/bun 或包含官方 CLI 安装路径的进程
+            let candidateMatch: (isCandidate: Bool, isNode: Bool) = pathBuf.withUnsafeBufferPointer { ptr in
+                guard let base = ptr.baseAddress else { return (false, false) }
+                let len = Int(length)
+                let lastSlash = strrchr(base, Int32(UInt8(ascii: "/")))
+                if let slash = lastSlash {
+                    let namePtr = slash.advanced(by: 1)
+                    if strcmp(namePtr, "claude") == 0 {
+                        return (true, false)
+                    }
+                    if strcmp(namePtr, "node") == 0 || strcmp(namePtr, "bun") == 0 {
+                        return (true, true)
+                    }
+                }
+                if len > 20 && (strstr(base, "/.local/share/claude/versions/") != nil
+                    || strstr(base, "/Caskroom/claude-code/") != nil) {
+                    return (true, false)
+                }
+                return (false, false)
+            }
+            guard candidateMatch.isCandidate else { continue }
+
+            guard let meta = bsdMeta(for: pid), meta.uid == myUid else { continue }
+
+            let path = String(cString: pathBuf)
+            let parsed = procArgsAndEnv(for: pid)
+            let args = parsed?.arguments ?? []
+            let env = parsed?.environment ?? [:]
+
+            guard isTargetClaudeCliProcess(
+                pid: pid,
+                executablePath: path,
+                arguments: args,
+                claudeAppPath: claudeAppPath,
+                selfPid: selfPid
+            ) else {
+                continue
+            }
+
+            results.append(
+                ClaudeCliProcessInfo(
+                    pid: pid,
+                    executablePath: path,
+                    arguments: args,
+                    environment: env,
+                    isNodeHosted: candidateMatch.isNode,
+                    startTimeSec: meta.startTimeSec
+                )
+            )
+        }
+
+        return results.sorted { $0.pid < $1.pid }
+    }
+
+    /// 枚举 Ring 2 派生子进程（由 Claude Desktop 或 Claude Code CLI 派生的 MCP Server / Cowork / 工具进程）：
     /// 结合 (1) PPID 进程树 + 启动时间戳校验 与 (2) KERN_PROCARGS2 CLAUDEGUARD_SESSION 环境变量印记（防 double-fork 孤儿逃逸）
     static func findDerivedChildProcesses(
         ring1Processes: [ClaudeProcessInfo],
+        cliProcesses: [ClaudeCliProcessInfo] = [],
         sessionNonce: String?
     ) -> [DerivedChildProcessInfo] {
-        guard !ring1Processes.isEmpty else { return [] }
+        guard !ring1Processes.isEmpty || !cliProcesses.isEmpty else { return [] }
         let selfPid = ProcessInfo.processInfo.processIdentifier
         let currentUid = getuid()
-        let ring1Pids = Set(ring1Processes.map(\.pid))
-        let minStartSec = ring1Processes.map(\.startTimeSec).filter { $0 > 0 }.min() ?? 0
+        let rootPids = Set(ring1Processes.map(\.pid)).union(cliProcesses.map(\.pid))
+        let allStarts = (ring1Processes.map(\.startTimeSec) + cliProcesses.map(\.startTimeSec)).filter { $0 > 0 }
+        let minStartSec = allStarts.min() ?? 0
 
         let allPids = allProcessIds()
         var metaByPid: [pid_t: BsdProcessMeta] = [:]
@@ -445,12 +626,13 @@ enum ProcessManager {
         // 1. BFS 追溯所有直系与递归子孙进程（校验 child.startTimeSec >= parent.startTimeSec 防 PID 复用）
         var descendantPids: Set<pid_t> = []
         var queue: [(pid: pid_t, startSec: Int64)] = ring1Processes.map { ($0.pid, $0.startTimeSec) }
+            + cliProcesses.map { ($0.pid, $0.startTimeSec) }
         var head = 0
         while head < queue.count {
             let current = queue[head]
             head += 1
             for childPid in childrenByParent[current.pid] ?? [] {
-                guard !ring1Pids.contains(childPid), !descendantPids.contains(childPid) else { continue }
+                guard !rootPids.contains(childPid), !descendantPids.contains(childPid) else { continue }
                 guard let childMeta = metaByPid[childPid] else { continue }
                 if current.startSec == 0 || childMeta.startTimeSec == 0 || childMeta.startTimeSec >= current.startSec - 1 {
                     descendantPids.insert(childPid)
@@ -463,7 +645,7 @@ enum ProcessManager {
         var stampedPids: Set<pid_t> = []
         if let nonce = sessionNonce, !nonce.isEmpty {
             for (pid, meta) in metaByPid {
-                guard !ring1Pids.contains(pid) else { continue }
+                guard !rootPids.contains(pid) else { continue }
                 if minStartSec > 0 && meta.startTimeSec > 0 && meta.startTimeSec < minStartSec - 2 {
                     continue
                 }
@@ -624,6 +806,43 @@ enum ProcessManager {
             }
         }
         return Array(killed).sorted()
+    }
+
+    /// 熔断秒杀所有运行中的 Claude Code CLI 进程（严守防误杀红线，先 SIGSTOP 再 SIGKILL）
+    @discardableResult
+    static func killAllClaudeCliImmediately(
+        claudeAppPath: String = "/Applications/Claude.app"
+    ) -> [pid_t] {
+        var killed: Set<pid_t> = []
+        let firstPass = findClaudeCliProcesses(claudeAppPath: claudeAppPath)
+        for proc in firstPass {
+            _ = Darwin.kill(proc.pid, SIGSTOP)
+        }
+        for proc in firstPass {
+            _ = Darwin.kill(proc.pid, SIGKILL)
+            killed.insert(proc.pid)
+        }
+        if !firstPass.isEmpty {
+            usleep(40_000)
+            let secondPass = findClaudeCliProcesses(claudeAppPath: claudeAppPath)
+            for proc in secondPass {
+                _ = Darwin.kill(proc.pid, SIGKILL)
+                killed.insert(proc.pid)
+            }
+        }
+        return Array(killed).sorted()
+    }
+
+    /// 向运行中的 Claude Code CLI 进程发送优雅退出信号 (SIGTERM)
+    @discardableResult
+    static func requestGracefulTerminationForClaudeCli(
+        claudeAppPath: String = "/Applications/Claude.app"
+    ) -> [pid_t] {
+        let procs = findClaudeCliProcesses(claudeAppPath: claudeAppPath)
+        for proc in procs {
+            _ = Darwin.kill(proc.pid, SIGTERM)
+        }
+        return procs.map(\.pid).sorted()
     }
 
     /// 精准强杀单个逃逸的 Ring 2 派生子进程（校验启动时间戳与非自杀防线，防 PID 复用误杀）

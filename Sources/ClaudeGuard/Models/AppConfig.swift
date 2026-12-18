@@ -71,6 +71,11 @@ struct AppConfig: Codable, Equatable, Sendable {
     var clashControllerUrl: String
     var clashControllerSecret: String
 
+    // v2.2.0 新增 Claude Code CLI 联合守护选项（向后兼容旧版 config.json）
+    var guardClaudeCli: Bool
+    var syncClaudeCliProxy: Bool
+    var killCliOnSleep: Bool
+
     enum CodingKeys: String, CodingKey {
         case activeDesktopPresetId
         case lastLaunchedDesktopPresetId
@@ -91,6 +96,9 @@ struct AppConfig: Codable, Equatable, Sendable {
         case allowedLocalIpcPorts
         case clashControllerUrl
         case clashControllerSecret
+        case guardClaudeCli
+        case syncClaudeCliProxy
+        case killCliOnSleep
     }
 
     init(
@@ -112,7 +120,10 @@ struct AppConfig: Codable, Equatable, Sendable {
         killClaudeOnChildLeak: Bool = false,
         allowedLocalIpcPorts: [Int] = [],
         clashControllerUrl: String = "",
-        clashControllerSecret: String = ""
+        clashControllerSecret: String = "",
+        guardClaudeCli: Bool = true,
+        syncClaudeCliProxy: Bool = true,
+        killCliOnSleep: Bool = true
     ) {
         self.activeDesktopPresetId = activeDesktopPresetId
         self.lastLaunchedDesktopPresetId = lastLaunchedDesktopPresetId
@@ -133,6 +144,9 @@ struct AppConfig: Codable, Equatable, Sendable {
         self.allowedLocalIpcPorts = allowedLocalIpcPorts
         self.clashControllerUrl = clashControllerUrl
         self.clashControllerSecret = clashControllerSecret
+        self.guardClaudeCli = guardClaudeCli
+        self.syncClaudeCliProxy = syncClaudeCliProxy
+        self.killCliOnSleep = killCliOnSleep
     }
 
     init(from decoder: Decoder) throws {
@@ -157,6 +171,9 @@ struct AppConfig: Codable, Equatable, Sendable {
         self.allowedLocalIpcPorts = try c.decodeIfPresent([Int].self, forKey: .allowedLocalIpcPorts) ?? def.allowedLocalIpcPorts
         self.clashControllerUrl = try c.decodeIfPresent(String.self, forKey: .clashControllerUrl) ?? def.clashControllerUrl
         self.clashControllerSecret = try c.decodeIfPresent(String.self, forKey: .clashControllerSecret) ?? def.clashControllerSecret
+        self.guardClaudeCli = try c.decodeIfPresent(Bool.self, forKey: .guardClaudeCli) ?? def.guardClaudeCli
+        self.syncClaudeCliProxy = try c.decodeIfPresent(Bool.self, forKey: .syncClaudeCliProxy) ?? def.syncClaudeCliProxy
+        self.killCliOnSleep = try c.decodeIfPresent(Bool.self, forKey: .killCliOnSleep) ?? def.killCliOnSleep
     }
 
     static let defaultPresets: [ProxyPreset] = [
@@ -201,7 +218,10 @@ struct AppConfig: Codable, Equatable, Sendable {
         killClaudeOnChildLeak: false,
         allowedLocalIpcPorts: [],
         clashControllerUrl: "",
-        clashControllerSecret: ""
+        clashControllerSecret: "",
+        guardClaudeCli: true,
+        syncClaudeCliProxy: true,
+        killCliOnSleep: true
     )
 
     var activePreset: ProxyPreset {

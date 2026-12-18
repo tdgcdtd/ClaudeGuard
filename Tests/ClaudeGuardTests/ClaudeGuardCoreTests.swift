@@ -445,6 +445,9 @@ struct ClaudeGuardCoreTests {
         #expect(decoded.freezeDesktopOnSleep == true)
         #expect(decoded.auditDerivedChildProcesses == true)
         #expect(decoded.killClaudeOnChildLeak == false)
+        #expect(decoded.guardClaudeCli == true)
+        #expect(decoded.syncClaudeCliProxy == true)
+        #expect(decoded.killCliOnSleep == true)
         // 重复 ID 必须自动去重
         #expect(decoded.presets.count == 2)
         #expect(decoded.presets[0].id == "jp-static")
@@ -626,5 +629,154 @@ struct ClaudeGuardCoreTests {
         #expect(ProcessManager.cleanupDerivedSessionChildren(sessionNonce: "   ", graceMs: 0).isEmpty)
         let unmatched = ProcessManager.cleanupDerivedSessionChildren(sessionNonce: "non-existent-\(UUID().uuidString)", graceMs: 0)
         #expect(unmatched.isEmpty)
+    }
+
+    // MARK: - 8. Claude Code CLI 进程识别、冲突环境变量与 ~/.claude/settings.json 无损代理锁测试
+
+    @Test("Claude Code CLI 精准进程识别与防误杀红线")
+    func claudeCliProcessDetectionAndSafety() {
+        let selfPid: pid_t = 9999
+
+        // 合法命中：Native 安装器、版本号路径、Homebrew Cask、npm Node 托管
+        #expect(ProcessManager.isTargetClaudeCliProcess(
+            pid: 4001,
+            executablePath: "/Users/alice/.local/bin/claude",
+            arguments: ["/Users/alice/.local/bin/claude"],
+            selfPid: selfPid
+        ))
+        #expect(ProcessManager.isTargetClaudeCliProcess(
+            pid: 4002,
+            executablePath: "/Users/alice/.local/share/claude/versions/2.1.50",
+            arguments: ["/Users/alice/.local/share/claude/versions/2.1.50", "--resume"],
+            selfPid: selfPid
+        ))
+        #expect(ProcessManager.isTargetClaudeCliProcess(
+            pid: 4003,
+            executablePath: "/opt/homebrew/Caskroom/claude-code/2.1.50/claude",
+            arguments: ["claude"],
+            selfPid: selfPid
+        ))
+        #expect(ProcessManager.isTargetClaudeCliProcess(
+            pid: 4004,
+            executablePath: "/Users/alice/.nvm/versions/node/v22.0.0/bin/node",
+            arguments: ["node", "--no-warnings", "/Users/alice/.nvm/versions/node/v22.0.0/lib/node_modules/@anthropic-ai/claude-code/cli.js"],
+            selfPid: selfPid
+        ))
+
+        // 严禁误杀：自身 PID、ClaudeGuard、Claude Desktop、终端 grep/zsh、无关 Node 服务
+        #expect(!ProcessManager.isTargetClaudeCliProcess(
+            pid: selfPid,
+            executablePath: "/Users/alice/.local/bin/claude",
+            arguments: ["claude"],
+            selfPid: selfPid
+        ))
+        #expect(!ProcessManager.isTargetClaudeCliProcess(
+            pid: 4101,
+            executablePath: "/Applications/ClaudeGuard.app/Contents/MacOS/ClaudeGuard",
+            arguments: ["/Applications/ClaudeGuard.app/Contents/MacOS/ClaudeGuard"],
+            selfPid: selfPid
+        ))
+        #expect(!ProcessManager.isTargetClaudeCliProcess(
+            pid: 4102,
+            executablePath: "/Applications/Claude.app/Contents/MacOS/Claude",
+            arguments: ["/Applications/Claude.app/Contents/MacOS/Claude"],
+            selfPid: selfPid
+        ))
+        #expect(!ProcessManager.isTargetClaudeCliProcess(
+            pid: 4103,
+            executablePath: "/bin/zsh",
+            arguments: ["/bin/zsh", "-c", "grep claude README.md"],
+            selfPid: selfPid
+        ))
+        #expect(!ProcessManager.isTargetClaudeCliProcess(
+            pid: 4104,
+            executablePath: "/opt/homebrew/bin/node",
+            arguments: ["node", "/Users/alice/my-claude-notes/server.js"],
+            selfPid: selfPid
+        ))
+    }
+
+    @Test("Claude Code CLI 代理环境变量冲突检测")
+    func claudeCliConflictingProxyEnvironment() {
+        #expect(ProcessManager.conflictingCliProxyEnvironment(
+            environment: [
+                "https_proxy": "http://127.0.0.1:17891",
+                "HTTPS_PROXY": "http://127.0.0.1:17891",
+                "http_proxy": "http://localhost:17891"
+            ],
+            expectedHost: "127.0.0.1",
+            expectedPort: 17891
+        ) == nil)
+
+        // 空环境变量由 ~/.claude/settings.json 托管，不误报冲突
+        #expect(ProcessManager.conflictingCliProxyEnvironment(
+            environment: ["PATH": "/usr/bin"],
+            expectedHost: "127.0.0.1",
+            expectedPort: 17891
+        ) == nil)
+
+        // 指向 Clash 默认混流端口 7897 或另一地区端口 17892 必须报冲突
+        let clashConflict = ProcessManager.conflictingCliProxyEnvironment(
+            environment: ["https_proxy": "http://127.0.0.1:7897"],
+            expectedHost: "127.0.0.1",
+            expectedPort: 17891
+        )
+        #expect(clashConflict != nil)
+
+        let crossRegionConflict = ProcessManager.conflictingCliProxyEnvironment(
+            environment: ["HTTPS_PROXY": "http://127.0.0.1:17892"],
+            expectedHost: "127.0.0.1",
+            expectedPort: 17891
+        )
+        #expect(crossRegionConflict != nil)
+    }
+
+    @Test("ClaudeCliGuard 无损代理锁同步与 Orca 后台轮询风险检测")
+    func claudeCliGuardSyncAndOrcaCheck() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ClaudeCliGuardTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let settingsURL = tempDir.appendingPathComponent("settings.json")
+        let jpPreset = AppConfig.defaultPresets[0]
+        let usPreset = AppConfig.defaultPresets[1]
+
+        // 初始文件缺失
+        if case .missingFile = ClaudeCliGuard.inspectSettingsProxy(for: jpPreset, settingsURL: settingsURL) {
+            // expected
+        } else {
+            Issue.record("Expected .missingFile when settings.json does not exist")
+        }
+
+        // 先写入用户已有 hooks 与自定义 env，验证无损同步不会丢失原字段
+        let initialObj: [String: Any] = [
+            "hooks": ["Notification": [["command": "echo hi"]]],
+            "env": ["CUSTOM_USER_TOKEN": "keep-123"]
+        ]
+        try JSONSerialization.data(withJSONObject: initialObj, options: [.prettyPrinted]).write(to: settingsURL)
+
+        try ClaudeCliGuard.syncSettingsProxy(for: usPreset, settingsURL: settingsURL)
+        #expect(ClaudeCliGuard.inspectSettingsProxy(for: usPreset, settingsURL: settingsURL) == .synced(proxyUrl: "http://127.0.0.1:17891"))
+        #expect(!ClaudeCliGuard.inspectSettingsProxy(for: jpPreset, settingsURL: settingsURL).isSynced)
+
+        let savedRoot = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any])
+        #expect(savedRoot["hooks"] != nil)
+        let savedEnv = try #require(savedRoot["env"] as? [String: Any])
+        #expect(savedEnv["CUSTOM_USER_TOKEN"] as? String == "keep-123")
+        #expect(savedEnv["HTTPS_PROXY"] as? String == "http://127.0.0.1:17891")
+        #expect(savedEnv["https_proxy"] as? String == "http://127.0.0.1:17891")
+
+        // Orca 后台轮询检测
+        let orcaDir = tempDir.appendingPathComponent("orca", isDirectory: true)
+        try FileManager.default.createDirectory(at: orcaDir, withIntermediateDirectories: true)
+        let orcaSettings = orcaDir.appendingPathComponent("settings.json")
+
+        try #"{"claudeOAuthUsageEnabled": true}"#.data(using: .utf8)!.write(to: orcaSettings)
+        let detected = try #require(ClaudeCliGuard.detectOrcaUnsafePollingFile(searchDirectories: [orcaDir]))
+        #expect(URL(fileURLWithPath: detected).resolvingSymlinksInPath().path == orcaSettings.resolvingSymlinksInPath().path)
+
+        try #"{"claudeOAuthUsageEnabled": false}"#.data(using: .utf8)!.write(to: orcaSettings)
+        #expect(ClaudeCliGuard.detectOrcaUnsafePollingFile(searchDirectories: [orcaDir]) == nil)
     }
 }
