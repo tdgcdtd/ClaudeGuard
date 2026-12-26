@@ -277,3 +277,32 @@ struct AppConfig: Codable, Equatable, Sendable {
         return copy
     }
 }
+
+/// 预设编辑保存到磁盘；活动会话（包括唤醒复检）保持原配置。
+struct SessionConfiguration {
+    var active: AppConfig
+    private(set) var pending: AppConfig? = nil
+    private(set) var shouldSyncPending = false
+    var saved: AppConfig { pending ?? active }
+
+    mutating func stage(_ config: AppConfig, syncOnActivation: Bool = true) {
+        shouldSyncPending = syncOnActivation
+        pending = config
+    }
+
+    mutating func updateBoth(_ change: (inout AppConfig) -> Void) {
+        change(&active)
+        if var next = pending {
+            change(&next)
+            pending = next
+        }
+    }
+
+    mutating func activatePending() -> Bool {
+        guard let pending else { return false }
+        active = pending
+        self.pending = nil
+        shouldSyncPending = false
+        return true
+    }
+}

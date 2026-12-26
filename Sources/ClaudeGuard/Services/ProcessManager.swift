@@ -19,6 +19,15 @@ struct DerivedChildProcessInfo: Equatable, Sendable {
     var startTimeSec: Int64
     var executablePath: String
     var matchedBySessionStamp: Bool
+
+    var isStampedDesktopCode: Bool {
+        let root = NSHomeDirectory() + "/Library/Application Support/Claude/"
+        guard matchedBySessionStamp, executablePath.hasPrefix(root),
+              executablePath.hasSuffix("/claude.app/Contents/MacOS/claude"),
+              (executablePath as NSString).standardizingPath == executablePath else { return false }
+        return executablePath.hasPrefix(root + "claude-code-fixed/")
+            || executablePath.hasPrefix(root + "claude-code/")
+    }
 }
 
 struct ClaudeCliProcessInfo: Equatable, Sendable {
@@ -380,6 +389,8 @@ enum ProcessManager {
         var ppid: pid_t
         var uid: uid_t
         var startTimeSec: Int64
+        var startMicroseconds: UInt64
+        var isStopped: Bool
     }
 
     static func bsdMeta(for pid: pid_t) -> BsdProcessMeta? {
@@ -390,7 +401,9 @@ enum ProcessManager {
         return BsdProcessMeta(
             ppid: pid_t(info.pbi_ppid),
             uid: info.pbi_uid,
-            startTimeSec: Int64(info.pbi_start_tvsec)
+            startTimeSec: Int64(info.pbi_start_tvsec),
+            startMicroseconds: UInt64(info.pbi_start_tvusec),
+            isStopped: info.pbi_status == UInt32(SSTOP)
         )
     }
 

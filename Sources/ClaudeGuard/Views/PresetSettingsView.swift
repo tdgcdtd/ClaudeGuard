@@ -18,7 +18,7 @@ final class PresetSettingsDraft: ObservableObject {
     @Published var feedbackMessage: String?
 
     init(coordinator: GuardCoordinator) {
-        let cfg = coordinator.config
+        let cfg = coordinator.savedConfig
         self.draftConfig = cfg
         let rows = cfg.presets.map { EditablePresetRow(rowId: UUID(), preset: $0) }
         self.presetRows = rows
@@ -29,7 +29,7 @@ final class PresetSettingsDraft: ObservableObject {
     }
 
     func syncFromCoordinator(_ coordinator: GuardCoordinator) {
-        let cfg = coordinator.config
+        let cfg = coordinator.savedConfig
         self.draftConfig = cfg
         let rows = cfg.presets.map { EditablePresetRow(rowId: UUID(), preset: $0) }
         self.presetRows = rows
@@ -201,10 +201,15 @@ struct PresetSettingsView: View {
                 NSWorkspace.shared.activateFileViewerSelecting([coordinator.configStore.configFileURL])
             }
             Button("从磁盘重新加载") {
-                coordinator.reloadConfigFromDisk()
+                guard coordinator.reloadConfigFromDisk() else {
+                    draft.feedbackMessage = "读取失败，保留当前配置"
+                    return
+                }
                 draft.syncFromCoordinator(coordinator)
-                draft.feedbackMessage = "已重新加载磁盘配置"
+                draft.feedbackMessage = coordinator.hasPendingConfig ? "守护结束后生效" : "已重新加载磁盘配置"
             }
+
+            .disabled(!coordinator.canEditConfig)
 
             Button("同步 CLI 代理锁") {
                 coordinator.syncClaudeCliProxyNow()
@@ -219,9 +224,10 @@ struct PresetSettingsView: View {
 
             Spacer()
 
-            Button("保存并应用") {
+            Button(coordinator.phase.isGuarding || coordinator.phase.isFrozen ? "保存供下次使用" : "保存并应用") {
                 saveChanges()
             }
+            .disabled(!coordinator.canEditConfig)
             .buttonStyle(.borderedProminent)
         }
     }
@@ -265,9 +271,12 @@ struct PresetSettingsView: View {
             .compactMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
             .filter { (1...65535).contains($0) }
 
-        coordinator.applyUpdatedConfig(updated)
+        guard coordinator.applyUpdatedConfig(updated) else {
+            draft.feedbackMessage = "保存失败，保留原配置"
+            return
+        }
 
-        let savedConfig = coordinator.config
+        let savedConfig = coordinator.savedConfig
         let refreshedRows = savedConfig.presets.map { EditablePresetRow(rowId: UUID(), preset: $0) }
         draft.draftConfig = savedConfig
         draft.presetRows = refreshedRows
@@ -278,6 +287,6 @@ struct PresetSettingsView: View {
         }
         draft.blockedCountriesText = savedConfig.blockedCountries.joined(separator: ", ")
         draft.allowedLocalIpcPortsText = savedConfig.allowedLocalIpcPorts.map(String.init).joined(separator: ", ")
-        draft.feedbackMessage = "配置已保存"
+        draft.feedbackMessage = coordinator.hasPendingConfig ? "守护结束后生效" : "配置已保存"
     }
 }

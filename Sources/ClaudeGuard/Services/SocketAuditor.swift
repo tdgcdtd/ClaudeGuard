@@ -31,6 +31,7 @@ struct SocketAuditOutcome: Equatable, Sendable {
     var auditFailedPids: [pid_t]
     var totalSocketsInspected: Int
     var loopbackListenPorts: Set<Int> = []
+    var loopbackConnections: [SocketConnectionRecord] = []
 }
 
 enum SocketAuditor {
@@ -92,6 +93,30 @@ enum SocketAuditor {
             return !allowedPorts.contains(rport)
         }
         return false
+    }
+
+    private static func isEstablishedLoopback(_ socket: SocketConnectionRecord) -> Bool {
+        guard socket.proto == "TCP", socket.state == "ESTABLISHED",
+              let remote = socket.remoteHost, let port = socket.remotePort,
+              (1...65535).contains(port), (1...65535).contains(socket.localPort),
+              socket.localHost != remote || socket.localPort != port else { return false }
+        return isLoopbackHost(socket.localHost) && isLoopbackHost(remote)
+    }
+
+    // 只豁免本轮实际观察到的反向连接，不把客户端临时端口加入白名单。
+    static func isDesktopCodeIPC(
+        _ socket: SocketConnectionRecord, peers: [SocketConnectionRecord],
+        desktop: Set<pid_t>, code: Set<pid_t>, reserved: Set<Int>
+    ) -> Bool {
+        guard isEstablishedLoopback(socket), let port = socket.remotePort,
+              !reserved.contains(port), !reserved.contains(socket.localPort),
+              code.contains(socket.pid) || desktop.contains(socket.pid) else { return false }
+        return peers.contains { peer in
+            (code.contains(peer.pid) || (code.contains(socket.pid) && desktop.contains(peer.pid)))
+                && peer.localPort == port && peer.remotePort == socket.localPort
+                && peer.localHost == socket.remoteHost && peer.remoteHost == socket.localHost
+                && isEstablishedLoopback(peer)
+        }
     }
 
     static func parseEndpoint(_ token: String) -> SocketEndpoint? {
@@ -243,7 +268,8 @@ enum SocketAuditor {
             leaks: leaks,
             auditFailedPids: failedPids,
             totalSocketsInspected: allRecords.count,
-            loopbackListenPorts: listenPorts
+            loopbackListenPorts: listenPorts,
+            loopbackConnections: allRecords.filter(isEstablishedLoopback)
         )
     }
 

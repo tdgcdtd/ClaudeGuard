@@ -438,7 +438,7 @@ struct StatusPopoverView: View {
                     .controlSize(.large)
                 }
 
-                Text("当前已由内核 SIGSTOP 冻结 \(frozenPids.count) 个进程（唤醒期间零发包）")
+                Text("已冻结 \(frozenPids.count) 个进程，网络复检通过后恢复")
                     .font(.system(size: 10.5))
                     .foregroundColor(.secondary)
             }
@@ -474,7 +474,7 @@ struct StatusPopoverView: View {
                     }
                 }
                 .controlSize(.large)
-                .disabled(coordinator.phase == .checking || coordinator.isBusyLaunching)
+                .disabled(coordinator.phase == .checking || coordinator.phase == .wakingUp || coordinator.isBusyLaunching)
             }
         }
     }

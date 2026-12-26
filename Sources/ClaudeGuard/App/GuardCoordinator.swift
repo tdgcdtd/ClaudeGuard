@@ -3,7 +3,11 @@ import AppKit
 
 @MainActor
 final class GuardCoordinator: ObservableObject {
-    @Published var config: AppConfig
+    @Published private var settings: SessionConfiguration
+    var config: AppConfig { settings.active }
+    var savedConfig: AppConfig { settings.saved }
+    var hasPendingConfig: Bool { settings.pending != nil }
+    var canEditConfig: Bool { !isBusyLaunching && !isBusyStopping && phase != .wakingUp }
     @Published var phase: GuardPhase = .checking
     @Published var report: PreFlightReport
     @Published var portHealthList: [PresetPortHealth] = []
@@ -15,6 +19,7 @@ final class GuardCoordinator: ObservableObject {
     @Published var statusNoticeBanner: String?
     @Published var recentLogsText: String = ""
 
+    private let runtime: GuardRuntime
     let configStore: ConfigStore
     let eventLogger: EventLogger
     let watchdog: WatchdogService
@@ -22,10 +27,14 @@ final class GuardCoordinator: ObservableObject {
     let clashWatcher: ClashControllerWatcher
 
     private var preFlightTask: Task<Void, Never>?
-    private var wakeRecoveryTask: Task<Void, Never>?
+    private(set) var wakeRecoveryTask: Task<Void, Never>?
     private var activeSentinelPort: Int?
     private var activeSessionNonce: String?
+    private var launchAwaitingResume: String?
+    private var frozenChildren: [SessionChild] = []
     private var frozenPids: [pid_t] = []
+    private var frozenSessionPids: [pid_t] { frozenPids + frozenChildren.map(\.pid) }
+    private let pendingMessage = "已保存新配置，本次守护结束后生效"
     private var hasCorruptConfigOnDisk: Bool = false
 
     init(
@@ -33,8 +42,10 @@ final class GuardCoordinator: ObservableObject {
         eventLogger: EventLogger = EventLogger(),
         watchdog: WatchdogService? = nil,
         sentinelProxy: LocalSentinelProxy? = nil,
-        clashWatcher: ClashControllerWatcher? = nil
+        clashWatcher: ClashControllerWatcher? = nil,
+        runtime: GuardRuntime = GuardRuntime()
     ) {
+        self.runtime = runtime
         self.configStore = configStore
         self.eventLogger = eventLogger
         let resolvedWatchdog = watchdog ?? WatchdogService()
@@ -43,16 +54,17 @@ final class GuardCoordinator: ObservableObject {
         self.clashWatcher = clashWatcher ?? ClashControllerWatcher()
 
         let loadResult = configStore.loadWithDiagnostics()
-        self.config = loadResult.config
+        self.settings = SessionConfiguration(active: loadResult.config)
         if let loadErr = loadResult.errorMessage {
             self.hasCorruptConfigOnDisk = true
             self.statusErrorBanner = loadErr
         }
         self.report = PreFlightReport.initial(presetId: loadResult.config.activePreset.id)
-        self.loginItemEnabled = LoginItemService.isEnabled
+        self.loginItemEnabled = runtime.monitorSystem && LoginItemService.isEnabled
         self.recentLogsText = eventLogger.readRecentLogs()
 
         bindCallbacks()
+        guard runtime.monitorSystem else { return }
         resolvedWatchdog.installSystemListeners(initialConfig: loadResult.config)
         eventLogger.requestNotificationPermissionIfPossible()
     }
@@ -161,6 +173,7 @@ final class GuardCoordinator: ObservableObject {
             sentinelPort: sentinelPort,
             lastIpVerifiedAt: now
         )
+        guard runtime.monitorSystem else { return }
         self.watchdog.startGuarding(
             preset: preset,
             config: config,
@@ -183,6 +196,7 @@ final class GuardCoordinator: ObservableObject {
         sentinelProxy.shutGateImmediately()
         activeSentinelPort = nil
         activeSessionNonce = nil
+        launchAwaitingResume = nil
     }
 
     private func bindCallbacks() {
@@ -192,12 +206,14 @@ final class GuardCoordinator: ObservableObject {
 
         watchdog.onProcessExitedNormally = { [weak self] in
             guard let self else { return }
-            guard !self.phase.isLocked && !self.phase.isFrozen else { return }
+            guard !self.phase.isLocked && !self.phase.isFrozen, !self.watchdog.isControlledLaunchInProgress else { return }
+            let finishedPresetName = self.config.activePreset.name
             self.stopAllActiveGuards()
+            self.activateSavedConfig()
             self.phase = .checking
             self.eventLogger.log(
                 level: .info,
-                presetName: self.config.activePreset.name,
+                presetName: finishedPresetName,
                 reason: "受控 Claude 进程（Desktop / CLI）已全部退出，关闭哨兵代理并停止高频巡检"
             )
             self.refreshRecentLogs()
@@ -243,16 +259,18 @@ final class GuardCoordinator: ObservableObject {
         watchdog.onDerivedChildLeakHandled = { [weak self] child, leak in
             guard let self else { return }
             let procName = URL(fileURLWithPath: child.executablePath).lastPathComponent
-            let msg = "已精准强杀直连子进程 PID \(child.pid) (\(procName)) -> \(leak.remoteDisplay)"
+            let reason = SocketAuditor.isLoopbackHost(leak.remoteHost ?? "")
+                ? "未授权的本机端口连接" : "外网直连"
+            let msg = "检测到\(reason)，已请求终止子进程 PID \(child.pid) (\(procName)) -> \(leak.remoteDisplay)"
             self.statusErrorBanner = msg
             self.eventLogger.log(
                 level: .warning,
                 presetName: self.config.activePreset.name,
-                reason: "Ring 2 派生子进程直连外网已被精准截断",
-                detail: "PID \(child.pid) (\(procName), stamp=\(child.matchedBySessionStamp)) \(leak.proto) -> \(leak.remoteDisplay)"
+                reason: "Ring 2 派生子进程检测到\(reason)",
+                detail: "PID \(child.pid) (\(procName), stamp=\(child.matchedBySessionStamp), desktopCode=\(child.isStampedDesktopCode)) \(leak.proto) \(leak.rawName)"
             )
             self.eventLogger.sendNotification(
-                title: "⚠️ ClaudeGuard 截断直连子进程",
+                title: "⚠️ ClaudeGuard 子进程连接告警",
                 body: msg,
                 playSound: true
             )
@@ -310,7 +328,7 @@ final class GuardCoordinator: ObservableObject {
                         reason: "哨兵代理检测到上游异常，触发即时出口复验",
                         detail: detail
                     )
-                    self.watchdog.triggerUrgentUpstreamVerify(reason: "哨兵上游异常(\(detail))", holdSentinel: true)
+                    self.watchdog.triggerUrgentUpstreamVerify(reason: "哨兵上游异常(\(detail))")
                 }
             }
         }
@@ -325,7 +343,7 @@ final class GuardCoordinator: ObservableObject {
                     reason: "Clash 控制面检测到代理组节点切换，立即复验出口 IP",
                     detail: summary
                 )
-                self.watchdog.triggerUrgentUpstreamVerify(reason: "Clash 节点切换(\(summary))", holdSentinel: true)
+                self.watchdog.triggerUrgentUpstreamVerify(reason: "Clash 节点切换(\(summary))")
             }
         }
     }
@@ -333,13 +351,13 @@ final class GuardCoordinator: ObservableObject {
     // MARK: - 用户操作
 
     func selectPreset(_ presetId: String) {
-        guard !phase.isGuarding && !phase.isFrozen && !isBusyLaunching && !isBusyStopping else {
+        guard !phase.isGuarding && !phase.isFrozen && canEditConfig else {
             statusErrorBanner = "守护/启动/退出/冻结期间不可切换预设，请先完成当前操作"
             return
         }
         guard config.presets.contains(where: { $0.id == presetId }) else { return }
         statusNoticeBanner = nil
-        config.activeDesktopPresetId = presetId
+        settings.active.activeDesktopPresetId = presetId
         saveConfigSilently()
 
         if phase.isLocked {
@@ -358,6 +376,7 @@ final class GuardCoordinator: ObservableObject {
         fromWakeRecovery: Bool = false,
         keepGuardingPhase: Bool = false
     ) async {
+        guard fromWakeRecovery || phase != .wakingUp else { return }
         preFlightTask?.cancel()
         if !fromWakeRecovery {
             wakeRecoveryTask?.cancel()
@@ -377,26 +396,14 @@ final class GuardCoordinator: ObservableObject {
         }
 
         let keepActiveUI = phase.isFrozen || (keepGuardingPhase && phase.isGuarding)
-        if !keepActiveUI {
+        if !keepActiveUI && !fromWakeRecovery {
             phase = .checking
         }
         report = PreFlightReport.checking(presetId: preset.id)
 
         let sentinelPortSnapshot = activeSentinelPort
-        let bundleSnapshot = ProcessManager.snapshotRunningBundleIds()
-
         let task = Task {
-            async let fullReportTask = PreFlightChecker.runFullCheck(
-                preset: preset,
-                config: currentConfig,
-                activeSentinelPort: sentinelPortSnapshot,
-                bundleMap: bundleSnapshot
-            )
-            async let portsTask = PreFlightChecker.probeAllPresetPorts(presets: currentConfig.presets)
-
-            let finalReport = await fullReportTask
-            let ports = await portsTask
-
+            let (finalReport, ports) = await self.runtime.check(currentConfig, sentinelPortSnapshot)
             guard !Task.isCancelled else { return }
             self.report = finalReport
             self.portHealthList = ports
@@ -412,6 +419,7 @@ final class GuardCoordinator: ObservableObject {
                     let liveProcs = await Task.detached(priority: .utility) {
                         ProcessManager.findClaudeProcesses(claudeAppPath: currentConfig.claudeAppPath, bundleMap: liveBundle)
                     }.value
+                    guard !Task.isCancelled, !self.phase.isFrozen, !self.phase.isLocked else { return }
                     let effHost = sentinelPortSnapshot != nil ? "127.0.0.1" : preset.proxyHost
                     let effPort = sentinelPortSnapshot ?? preset.proxyPort
                     self.enterGuardingState(
@@ -459,7 +467,7 @@ final class GuardCoordinator: ObservableObject {
     func syncClaudeCliProxyNow() {
         let preset = config.activePreset
         do {
-            try ClaudeCliGuard.syncSettingsProxy(for: preset)
+            try runtime.syncCLI(preset)
             let url = ClaudeCliGuard.expectedHttpProxyUrl(for: preset)
             statusErrorBanner = nil
             statusNoticeBanner = "已同步 Claude Code CLI 代理锁至 \(preset.name) (\(url))"
@@ -562,7 +570,7 @@ final class GuardCoordinator: ObservableObject {
                 let stillAliveCli = await Task.detached(priority: .utility) {
                     ProcessManager.findClaudeCliProcesses(claudeAppPath: currentConfig.claudeAppPath)
                 }.value
-                guard !stillAliveCli.isEmpty, !self.phase.isLocked, !self.phase.isGuarding, !self.isBusyStopping else {
+                guard !stillAliveCli.isEmpty, !self.phase.isFrozen, self.phase != .wakingUp, !self.phase.isLocked, !self.phase.isGuarding, !self.isBusyStopping else {
                     return
                 }
                 self.enterGuardingState(
@@ -613,8 +621,9 @@ final class GuardCoordinator: ObservableObject {
         }
     }
 
-    func requestSafeLaunch() {
-        guard phase.canLaunch, !isBusyLaunching, !isBusyStopping else { return }
+    @discardableResult
+    func requestSafeLaunch() -> Task<Void, Never>? {
+        guard phase.canLaunch, !isBusyLaunching, !isBusyStopping else { return nil }
 
         // P1 修复：同步加锁，封堵 alert.runModal() 嵌套 RunLoop 期间切换预设或双击重入竞态
         statusNoticeBanner = nil
@@ -624,30 +633,18 @@ final class GuardCoordinator: ObservableObject {
         if config.requiresCrossRegionConfirmation(for: targetPreset.id) {
             let lastName = config.preset(for: config.lastLaunchedDesktopPresetId)?.name
                 ?? config.lastLaunchedDesktopPresetId
-            let alert = NSAlert()
-            alert.alertStyle = .critical
-            alert.messageText = "跨区启动风险警告"
-            alert.informativeText = "上次桌面端使用「\(lastName)」启动，当前目标为「\(targetPreset.name)」。跨区切换存在账号关联风控风险（Claude Desktop 共用本地登录态目录），是否确认切换？"
-            alert.addButton(withTitle: "确认跨区启动")
-            alert.addButton(withTitle: "取消")
-            if #available(macOS 14.0, *) {
-                NSApp.activate()
-            } else {
-                NSApp.activate(ignoringOtherApps: true)
-            }
-            let response = alert.runModal()
-            guard response == .alertFirstButtonReturn else {
+            guard runtime.confirmRegion(lastName, targetPreset.name) else {
                 isBusyLaunching = false
-                return
+                return nil
             }
             // P0 修复：alert.runModal() 期间如果后台触发了熔断锁，绝不放行
             guard !phase.isLocked else {
                 isBusyLaunching = false
-                return
+                return nil
             }
         }
 
-        Task {
+        return Task {
             await performSafeLaunchSequence(expectedPresetId: targetPreset.id)
         }
     }
@@ -690,34 +687,34 @@ final class GuardCoordinator: ObservableObject {
             }
         }
 
+        // 启动复核期间也可能触发紧急退出。
+        activeSessionNonce = sessionNonce
+        activeSentinelPort = startedSentinelPort
         watchdog.isControlledLaunchInProgress = true
         defer { watchdog.isControlledLaunchInProgress = false }
 
         do {
-            let launchedProcs = try await SafeLauncher.launch(
-                preset: preset,
-                config: currentConfig,
-                sentinelPort: startedSentinelPort,
-                sessionNonce: sessionNonce
-            )
+            let launchedCount = try await runtime.launch(currentConfig, startedSentinelPort, sessionNonce)
 
             // 再次确认启动过程中未发生外部熔断
             guard !phase.isLocked else {
                 sentinelProxy.shutGateImmediately()
-                ProcessManager.killAllClaudeImmediately(claudeAppPath: currentConfig.claudeAppPath)
+                _ = runtime.killDesktop(currentConfig.claudeAppPath, nil)
+                terminateSessionChildren(sessionNonce)
                 return
             }
-
-            config.lastLaunchedDesktopPresetId = preset.id
-            saveConfigSilently()
-            if currentConfig.syncClaudeCliProxy {
-                try? ClaudeCliGuard.syncSettingsProxy(for: preset)
+            guard activeSessionNonce == sessionNonce else { return }
+            if phase.isFrozen {
+                // 复核成功，但尚未恢复运行。失败重试期间不写入新预设。
+                launchAwaitingResume = sessionNonce
+                return
             }
+            recordSuccessfulLaunch(preset)
 
             let effHost = startedSentinelPort != nil ? "127.0.0.1" : preset.proxyHost
             let effPort = startedSentinelPort ?? preset.proxyPort
             let currentCliCount = currentConfig.guardClaudeCli
-                ? ProcessManager.findClaudeCliProcesses(claudeAppPath: currentConfig.claudeAppPath).count
+                ? runtime.cliCount(currentConfig.claudeAppPath)
                 : 0
 
             enterGuardingState(
@@ -727,7 +724,7 @@ final class GuardCoordinator: ObservableObject {
                 effectivePort: effPort,
                 sentinelPort: startedSentinelPort,
                 sessionNonce: sessionNonce,
-                controlledPidCount: launchedProcs.count,
+                controlledPidCount: launchedCount,
                 cliPidCount: currentCliCount
             )
 
@@ -736,7 +733,7 @@ final class GuardCoordinator: ObservableObject {
                 level: .launch,
                 presetName: preset.name,
                 reason: "安全启动 Claude Desktop 成功",
-                detail: "\(modeDesc) | 出口 \(preset.expectedExitIp) | 进程数 \(launchedProcs.count)"
+                detail: "\(modeDesc) | 出口 \(preset.expectedExitIp) | 进程数 \(launchedCount)"
             )
             refreshRecentLogs()
         } catch {
@@ -746,6 +743,18 @@ final class GuardCoordinator: ObservableObject {
                 reason: "启动后安全复核未通过",
                 detail: msg
             )
+        }
+    }
+
+    private func recordSuccessfulLaunch(_ preset: ProxyPreset) {
+        settings.updateBoth { $0.lastLaunchedDesktopPresetId = preset.id }
+        saveConfigSilently()
+        if config.syncClaudeCliProxy {
+            do {
+                try runtime.syncCLI(preset)
+            } catch {
+                statusErrorBanner = "同步 CLI 代理锁失败：\(error.localizedDescription)"
+            }
         }
     }
 
@@ -796,6 +805,7 @@ final class GuardCoordinator: ObservableObject {
             guard !self.phase.isLocked else { return }
 
             self.stopAllActiveGuards()
+            self.activateSavedConfig()
             self.phase = .checking
 
             let reason: String
@@ -935,11 +945,20 @@ final class GuardCoordinator: ObservableObject {
         statusNoticeBanner = nil
     }
 
+    @discardableResult
+    private func terminateSessionChildren(_ nonce: String?) -> [pid_t] {
+        guard config.auditDerivedChildProcesses || !frozenChildren.isEmpty else { return [] }
+        let killed = SessionChild.terminate(session: nonce, frozen: frozenChildren)
+        frozenChildren.removeAll()
+        return killed
+    }
+
     func triggerEmergencyKillSwitch(reason: String, detail: String) {
         statusNoticeBanner = nil
         preFlightTask?.cancel()
         wakeRecoveryTask?.cancel()
 
+        let nonce = activeSessionNonce
         // 0ms 物理断闸优先于进程信号：先向所有活跃连接发 TCP RST
         stopAllActiveGuards()
         watchdog.isKillSwitchLocked = true
@@ -948,17 +967,15 @@ final class GuardCoordinator: ObservableObject {
         let presetName = config.activePreset.name
         let bundleSnapshot = ProcessManager.snapshotRunningBundleIds()
 
-        // 若有冻结中的进程先一并强杀
-        if !frozenPids.isEmpty {
-            for pid in frozenPids {
-                _ = Darwin.kill(pid, SIGKILL)
-            }
-            frozenPids = []
-        }
-
-        let killedDesktop = ProcessManager.killAllClaudeImmediately(claudeAppPath: appPath, bundleMap: bundleSnapshot)
-        let killedCli = config.guardClaudeCli ? ProcessManager.killAllClaudeCliImmediately(claudeAppPath: appPath) : []
+        // 重新枚举 Desktop，避免按休眠前缓存的裸 PID 终止已复用的进程。
+        frozenPids = []
+        let killedDesktop = runtime.killDesktop(appPath, bundleSnapshot)
+        let killedCli = config.guardClaudeCli ? runtime.killCLI(appPath) : []
+        let killedChildren = terminateSessionChildren(nonce)
         var pidParts: [String] = []
+        if !killedChildren.isEmpty {
+            pidParts.append("派生 PID: \(killedChildren.map(String.init).joined(separator: ", "))")
+        }
         if !killedDesktop.isEmpty {
             pidParts.append("Desktop PID: \(killedDesktop.map(String.init).joined(separator: ", "))")
         }
@@ -968,6 +985,7 @@ final class GuardCoordinator: ObservableObject {
         let pidSummary = pidParts.isEmpty ? "无存活进程" : "已强杀 \(pidParts.joined(separator: " & "))"
         let fullDetail = detail.isEmpty ? pidSummary : "\(detail) | \(pidSummary)"
 
+        activateSavedConfig()
         // P0 修复：同步重置旧体检报告，杜绝旧 canPassGate 残留绕过熔断锁
         report = PreFlightReport.initial(presetId: config.activePreset.id)
         phase = .killSwitchLocked(reason: reason, detail: fullDetail, triggeredAt: Date())
@@ -986,17 +1004,20 @@ final class GuardCoordinator: ObservableObject {
     // MARK: - 休眠冻结 / 强杀与唤醒恢复保护
 
     private func handleSystemWillSleep() {
+        wakeRecoveryTask?.cancel()
+        if phase.isFrozen { preFlightTask?.cancel() }
         let currentConfig = config
         let wasGuarding = phase.isGuarding
-        let bundleSnapshot = ProcessManager.snapshotRunningBundleIds()
+        let bundleSnapshot = runtime.monitorSystem ? ProcessManager.snapshotRunningBundleIds() : [:]
 
         if currentConfig.killDesktopOnSleep {
+            let nonce = activeSessionNonce
             // 先 0ms 断哨兵闸门，再直接 SIGKILL 切断（零 300ms 临终发包窗口）
             stopAllActiveGuards()
-            let killed = ProcessManager.killAllClaudeImmediately(
-                claudeAppPath: currentConfig.claudeAppPath,
-                bundleMap: bundleSnapshot
-            )
+            let killed = runtime.killDesktop(currentConfig.claudeAppPath, bundleSnapshot)
+            terminateSessionChildren(nonce)
+            frozenPids = []
+            // CLI 可能继续运行，等唤醒确认旧会话已结束再切换配置。
             if !killed.isEmpty || wasGuarding {
                 eventLogger.log(
                     level: .sleepGuard,
@@ -1006,34 +1027,34 @@ final class GuardCoordinator: ObservableObject {
                 )
                 refreshRecentLogs()
             }
-        } else if currentConfig.freezeDesktopOnSleep && (wasGuarding || !ProcessManager.findClaudeProcesses(claudeAppPath: currentConfig.claudeAppPath, bundleMap: bundleSnapshot).isEmpty) {
+        } else if !phase.isFrozen && currentConfig.freezeDesktopOnSleep && (wasGuarding || runtime.hasDesktop(currentConfig.claudeAppPath)) {
             // TRIZ 破局：休眠保活冻结闸门（挂起哨兵代理 + 内核级 SIGSTOP 冻结进程，保留窗口草稿且唤醒瞬间零发包）
             sentinelProxy.setHoldMode(true)
             watchdog.stopGuarding()
             clashWatcher.stop()
-            let frozen = ProcessManager.freezeClaudeProcesses(
-                claudeAppPath: currentConfig.claudeAppPath,
-                bundleMap: bundleSnapshot
-            )
+            let frozen = runtime.freeze(currentConfig.claudeAppPath, bundleSnapshot)
             if !frozen.isEmpty {
                 frozenPids = frozen
+                if currentConfig.auditDerivedChildProcesses {
+                    frozenChildren = SessionChild.freeze(session: activeSessionNonce, excluding: Set(frozen))
+                }
                 phase = .frozenOnWake(
                     presetId: currentConfig.activePreset.id,
-                    frozenPids: frozen,
+                    frozenPids: frozenSessionPids,
                     reason: "系统休眠前已安全冻结（SIGSTOP），唤醒体检通过后将自动解冻"
                 )
                 eventLogger.log(
                     level: .sleepGuard,
                     presetName: currentConfig.activePreset.name,
                     reason: "系统即将休眠，已 SIGSTOP 冻结 Claude Desktop 保活防泄露",
-                    detail: "冻结 PID: \(frozen.map(String.init).joined(separator: ", "))"
+                    detail: "派生进程 \(frozenChildren.count) 个，冻结 Desktop PID: \(frozen.map(String.init).joined(separator: ", "))"
                 )
                 refreshRecentLogs()
             }
         }
 
         if currentConfig.guardClaudeCli && currentConfig.killCliOnSleep {
-            let cliKilled = ProcessManager.killAllClaudeCliImmediately(claudeAppPath: currentConfig.claudeAppPath)
+            let cliKilled = runtime.killCLI(currentConfig.claudeAppPath)
             if !cliKilled.isEmpty {
                 eventLogger.log(
                     level: .sleepGuard,
@@ -1074,13 +1095,21 @@ final class GuardCoordinator: ObservableObject {
         }
         report = PreFlightReport.checking(presetId: config.activePreset.id)
 
+        let waitForNetwork = runtime.waitForNetwork
         wakeRecoveryTask = Task { [weak self] in
             // 唤醒后等待 3 秒让 Wi-Fi 与 Clash Verge 恢复（期间若已冻结则零发包）
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            await waitForNetwork()
             guard !Task.isCancelled, let self else { return }
             guard !self.phase.isLocked else { return }
 
-            await self.runPreFlightCheck(manualUnlock: false, fromWakeRecovery: true)
+            // 合盖可能结束旧会话。必须在体检取配置快照前提交。
+            var syncFailed = false
+            if self.phase == .wakingUp, self.hasPendingConfig, !self.isBusyLaunching,
+               !self.isBusyStopping, !self.hasRunningSession {
+                self.stopAllActiveGuards()
+                syncFailed = !self.activateSavedConfig()
+            }
+            await self.runPreFlightCheck(manualUnlock: false, preserveErrorBanner: syncFailed, fromWakeRecovery: true)
             guard !Task.isCancelled, !self.phase.isLocked else { return }
 
             if !self.frozenPids.isEmpty {
@@ -1089,7 +1118,7 @@ final class GuardCoordinator: ObservableObject {
                 } else {
                     self.phase = .frozenOnWake(
                         presetId: self.config.activePreset.id,
-                        frozenPids: self.frozenPids,
+                        frozenPids: self.frozenSessionPids,
                         reason: "唤醒复检未通过（\(self.report.firstFailureSummary ?? "代理未就绪")），进程仍保持安全冻结"
                     )
                 }
@@ -1105,15 +1134,17 @@ final class GuardCoordinator: ObservableObject {
     }
 
     func retryUnfreezeFrozenClaude() {
-        guard !frozenPids.isEmpty else { return }
-        Task {
+        guard !frozenPids.isEmpty, phase.isFrozen else { return }
+        wakeRecoveryTask?.cancel()
+        wakeRecoveryTask = Task {
             await runPreFlightCheck(manualUnlock: false, fromWakeRecovery: true)
+            guard !Task.isCancelled, phase.isFrozen, !frozenPids.isEmpty else { return }
             if report.canPassGate {
                 resumeFrozenClaudeAndGuard()
             } else {
                 phase = .frozenOnWake(
                     presetId: config.activePreset.id,
-                    frozenPids: frozenPids,
+                    frozenPids: frozenSessionPids,
                     reason: "复检仍未通过（\(report.firstFailureSummary ?? "代理异常")），继续保持冻结"
                 )
             }
@@ -1125,16 +1156,22 @@ final class GuardCoordinator: ObservableObject {
         let currentConfig = config
         let preset = currentConfig.activePreset
 
-        sentinelProxy.setHoldMode(false)
-        let resumed = ProcessManager.unfreezeClaudeProcesses(pidsToResume, claudeAppPath: currentConfig.claudeAppPath)
+        let resumed = runtime.resume(pidsToResume, currentConfig.claudeAppPath)
         frozenPids = []
 
         if resumed.isEmpty {
+            terminateSessionChildren(activeSessionNonce)
             stopAllActiveGuards()
-            phase = .readySafe
+            activateSavedConfig()
+            phase = .checking
+            Task { await runPreFlightCheck(manualUnlock: false) }
             return
         }
 
+        if let nonce = launchAwaitingResume, nonce == activeSessionNonce {
+            launchAwaitingResume = nil
+            recordSuccessfulLaunch(preset)
+        }
         let effHost = activeSentinelPort != nil ? "127.0.0.1" : preset.proxyHost
         let effPort = activeSentinelPort ?? preset.proxyPort
         enterGuardingState(
@@ -1146,11 +1183,14 @@ final class GuardCoordinator: ObservableObject {
             sessionNonce: activeSessionNonce,
             controlledPidCount: resumed.count
         )
+        sentinelProxy.setHoldMode(false)
+        let resumedChildren = frozenChildren.filter { $0.resume() }
+        frozenChildren.removeAll()
         eventLogger.log(
             level: .sleepGuard,
             presetName: preset.name,
             reason: "唤醒复检通过，已 SIGCONT 解冻恢复守护",
-            detail: "恢复 PID: \(resumed.map(String.init).joined(separator: ", "))"
+            detail: "派生进程 \(resumedChildren.count) 个，恢复 Desktop PID: \(resumed.map(String.init).joined(separator: ", "))"
         )
         eventLogger.sendNotification(
             title: "✅ ClaudeGuard 已自动解冻恢复守护",
@@ -1163,13 +1203,14 @@ final class GuardCoordinator: ObservableObject {
     func cleanupBeforeTermination(killRunningClaude: Bool) {
         preFlightTask?.cancel()
         wakeRecoveryTask?.cancel()
+        let nonce = activeSessionNonce
         stopAllActiveGuards()
 
         if killRunningClaude {
-            let killedDesktop = ProcessManager.killAllClaudeImmediately(claudeAppPath: config.claudeAppPath)
-            let killedCli = config.guardClaudeCli ? ProcessManager.killAllClaudeCliImmediately(claudeAppPath: config.claudeAppPath) : []
+            let killedDesktop = runtime.killDesktop(config.claudeAppPath, nil)
+            let killedCli = config.guardClaudeCli ? runtime.killCLI(config.claudeAppPath) : []
             frozenPids = []
-            let allKilled = killedDesktop + killedCli
+            let allKilled = killedDesktop + killedCli + terminateSessionChildren(nonce)
             eventLogger.log(
                 level: .killSwitch,
                 presetName: config.activePreset.name,
@@ -1178,9 +1219,21 @@ final class GuardCoordinator: ObservableObject {
             )
         } else if !frozenPids.isEmpty {
             // 退出守护但不强杀时必须解冻 SIGSTOP 进程，避免留下永久假死僵尸窗口
-            _ = ProcessManager.unfreezeClaudeProcesses(frozenPids, claudeAppPath: config.claudeAppPath)
+            _ = runtime.resume(frozenPids, config.claudeAppPath)
+            for child in frozenChildren { child.resume() }
+            frozenChildren.removeAll()
             frozenPids = []
         }
+
+        // 强制退出后框架还会再次回调。仅消费一次，退出期间不重启监听器。
+        if hasPendingConfig && !hasRunningSession {
+            activateSavedConfig(terminating: true)
+        }
+    }
+
+    private var hasRunningSession: Bool {
+        runtime.hasDesktop(config.claudeAppPath)
+            || (config.guardClaudeCli && runtime.cliCount(config.claudeAppPath) > 0)
     }
 
     // MARK: - 配置与开关
@@ -1192,11 +1245,13 @@ final class GuardCoordinator: ObservableObject {
         freezeDesktopOnSleep: Bool? = nil,
         guardClaudeCli: Bool? = nil
     ) {
-        if let v = killDesktopOnSleep { config.killDesktopOnSleep = v }
-        if let v = killDonutOnSleep { config.killDonutOnSleep = v }
-        if let v = guardRogueLaunch { config.guardRogueLaunch = v }
-        if let v = freezeDesktopOnSleep { config.freezeDesktopOnSleep = v }
-        if let v = guardClaudeCli { config.guardClaudeCli = v }
+        settings.updateBoth { config in
+            if let v = killDesktopOnSleep { config.killDesktopOnSleep = v }
+            if let v = killDonutOnSleep { config.killDonutOnSleep = v }
+            if let v = guardRogueLaunch { config.guardRogueLaunch = v }
+            if let v = freezeDesktopOnSleep { config.freezeDesktopOnSleep = v }
+            if let v = guardClaudeCli { config.guardClaudeCli = v }
+        }
         saveConfigSilently()
         if guardClaudeCli != nil && !phase.isGuarding && !phase.isLocked && !phase.isFrozen {
             Task { await runPreFlightCheck(manualUnlock: false) }
@@ -1213,45 +1268,65 @@ final class GuardCoordinator: ObservableObject {
         }
     }
 
-    func applyUpdatedConfig(_ newConfig: AppConfig) {
-        let sanitized = newConfig.sanitized()
-        let wasGuarding = phase.isGuarding
-        let oldPreset = config.activePreset
-        config = sanitized
-        hasCorruptConfigOnDisk = false
-        saveConfigSilently(forceSave: true)
-
-        // 若未发生未确认的跨区预设切换且开启了 CLI 自动同步，自动同步 ~/.claude/settings.json
-        if sanitized.syncClaudeCliProxy && !sanitized.requiresCrossRegionConfirmation(for: sanitized.activePreset.id) {
-            try? ClaudeCliGuard.syncSettingsProxy(for: sanitized.activePreset)
-        }
-
-        if wasGuarding {
-            let newPreset = sanitized.activePreset
-            if oldPreset.proxyHost != newPreset.proxyHost || oldPreset.proxyPort != newPreset.proxyPort
-                || oldPreset.expectedExitIp != newPreset.expectedExitIp {
-                statusErrorBanner = "配置已保存；当前守护会话继续沿用启动时的预设参数，重启 Claude Desktop 后生效"
+    @discardableResult
+    private func activateSavedConfig(terminating: Bool = false) -> Bool {
+        let shouldSync = settings.shouldSyncPending
+        guard settings.activatePending() else { return true }
+        if runtime.monitorSystem && !terminating { watchdog.updateConfigSnapshot(config) }
+        let preset = config.activePreset
+        if statusNoticeBanner == pendingMessage { statusNoticeBanner = nil }
+        if shouldSync && config.syncClaudeCliProxy && !config.requiresCrossRegionConfirmation(for: preset.id) {
+            do {
+                try runtime.syncCLI(preset)
+            } catch {
+                statusErrorBanner = "同步 CLI 代理锁失败：\(error.localizedDescription)"
+                eventLogger.log(level: .warning, presetName: preset.name, reason: "同步 CLI 代理锁失败", detail: error.localizedDescription)
+                return false
             }
+        }
+        return true
+    }
+
+    private func acceptSavedConfig(_ updated: AppConfig, syncOnActivation: Bool) {
+        settings.stage(updated, syncOnActivation: syncOnActivation)
+        hasCorruptConfigOnDisk = false
+        if phase.isGuarding || phase.isFrozen {
+            statusNoticeBanner = pendingMessage
+            return
+        }
+        let syncFailed = !activateSavedConfig()
+        if phase.isLocked {
+            report = .initial(presetId: config.activePreset.id)
             Task { await refreshAllPorts() }
-        } else if !phase.isLocked && !phase.isFrozen {
-            Task { await runPreFlightCheck(manualUnlock: false) }
         } else {
-            Task { await refreshAllPorts() }
+            Task { await runPreFlightCheck(manualUnlock: false, preserveErrorBanner: syncFailed) }
         }
     }
 
-    func reloadConfigFromDisk() {
-        let result = configStore.loadWithDiagnostics()
-        config = result.config
-        hasCorruptConfigOnDisk = (result.errorMessage != nil)
-        statusErrorBanner = result.errorMessage
-        watchdog.updateConfigSnapshot(result.config)
-        Task {
-            await refreshAllPorts()
-            if !phase.isGuarding && !phase.isLocked && !phase.isFrozen {
-                await runPreFlightCheck(manualUnlock: false, preserveErrorBanner: hasCorruptConfigOnDisk)
-            }
+    func applyUpdatedConfig(_ newConfig: AppConfig) -> Bool {
+        guard canEditConfig else { return false }
+        var updated = newConfig.sanitized()
+        updated.lastLaunchedDesktopPresetId = config.lastLaunchedDesktopPresetId
+        do {
+            try configStore.save(updated)
+        } catch {
+            statusErrorBanner = "保存配置文件失败：\(error.localizedDescription)"
+            return false
         }
+        acceptSavedConfig(updated, syncOnActivation: true)
+        return true
+    }
+
+    func reloadConfigFromDisk() -> Bool {
+        guard canEditConfig else { return false }
+        let result = configStore.loadWithDiagnostics()
+        if let error = result.errorMessage {
+            hasCorruptConfigOnDisk = true
+            statusErrorBanner = error
+            return false
+        }
+        acceptSavedConfig(result.config, syncOnActivation: false)
+        return true
     }
 
     func refreshRecentLogs() {
@@ -1263,15 +1338,15 @@ final class GuardCoordinator: ObservableObject {
         refreshRecentLogs()
     }
 
-    private func saveConfigSilently(forceSave: Bool = false) {
+    private func saveConfigSilently() {
         // 磁盘上原配置损坏时，防止点一个快捷开关直接覆盖原 config.json
-        if hasCorruptConfigOnDisk && !forceSave {
-            watchdog.updateConfigSnapshot(config)
+        if hasCorruptConfigOnDisk {
+            if runtime.monitorSystem { watchdog.updateConfigSnapshot(config) }
             return
         }
         do {
-            try configStore.save(config)
-            watchdog.updateConfigSnapshot(config)
+            try configStore.save(savedConfig)
+            if runtime.monitorSystem { watchdog.updateConfigSnapshot(config) }
         } catch {
             statusErrorBanner = "保存配置文件失败：\(error.localizedDescription)"
         }

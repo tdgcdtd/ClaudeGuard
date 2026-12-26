@@ -2,8 +2,27 @@ import Foundation
 import AppKit
 import Network
 
+/// 每个来源只承认最近一次检查。旧任务取消或迟到时不能解除新任务的挂起。
+struct VerificationHolds {
+    enum Source { case path, urgent }
+    private var pending: [Source: UUID] = [:]
+
+    mutating func begin(_ source: Source) -> UUID {
+        let token = UUID()
+        pending[source] = token
+        return token
+    }
+
+    mutating func finish(_ source: Source, token: UUID) -> Bool {
+        guard pending[source] == token else { return false }
+        pending[source] = nil
+        return pending.isEmpty
+    }
+}
+
 @MainActor
 final class WatchdogService {
+    private var holds = VerificationHolds()
     private var pathMonitor: NWPathMonitor?
     private let pathQueue = DispatchQueue(label: "com.claudeguard.nwpath", qos: .utility)
     private var lastPathStatus: NWPath.Status?
@@ -211,7 +230,7 @@ final class WatchdogService {
                         }
                     }
 
-                    let ring1Audit = procs.isEmpty
+                    var ring1Audit = procs.isEmpty
                         ? emptyAudit
                         : SocketAuditor.auditProcessesWithStatus(
                             pids: procs.map(\.pid),
@@ -244,7 +263,24 @@ final class WatchdogService {
                                 allowedLoopbackPorts: childAllowedPorts
                             )
                             childListenPorts = childAudit.loopbackListenPorts
-                            if let leak = childAudit.leaks.first,
+                            let codePids = Set(derived.filter(\.isStampedDesktopCode).map(\.pid))
+                            var childLeaks = childAudit.leaks
+                            if !codePids.isEmpty && !procs.isEmpty &&
+                                (!childLeaks.isEmpty || !ring1Audit.leaks.isEmpty) {
+                                let desktopPids = Set(procs.map(\.pid))
+                                let peers = ring1Audit.loopbackConnections + childAudit.loopbackConnections
+                                let reserved = Set(snapshotConfig.presets.map(\.proxyPort))
+                                    .union([7890, 7897, effectiveProxyPort, preset.proxyPort])
+                                func verified(_ socket: SocketConnectionRecord) -> Bool {
+                                    SocketAuditor.isDesktopCodeIPC(
+                                        socket, peers: peers, desktop: desktopPids,
+                                        code: codePids, reserved: reserved
+                                    )
+                                }
+                                childLeaks.removeAll(where: verified)
+                                ring1Audit.leaks.removeAll(where: verified)
+                            }
+                            if let leak = childLeaks.first,
                                let culprit = derived.first(where: { $0.pid == leak.pid }) {
                                 foundRing2Leak = (culprit, leak)
                             }
@@ -359,8 +395,8 @@ final class WatchdogService {
                     if snapshotConfig.killClaudeOnChildLeak {
                         _ = ProcessManager.killDerivedChildSafely(culprit)
                         self.onTriggerKillSwitch?(
-                            "检测到 Claude 派生子进程直连外网",
-                            "子进程 PID \(culprit.pid) (\(URL(fileURLWithPath: culprit.executablePath).lastPathComponent)) \(leak.proto) -> \(leak.remoteDisplay)"
+                            "检测到 Claude 派生子进程存在未授权连接",
+                            "子进程 PID \(culprit.pid) (\(URL(fileURLWithPath: culprit.executablePath).lastPathComponent)) \(leak.proto) \(leak.rawName)"
                         )
                         break
                     } else {
@@ -380,8 +416,7 @@ final class WatchdogService {
                     preset: preset,
                     blockedCountries: (self.activeConfig ?? config).blockedCountries,
                     generation: gen,
-                    triggerContext: nil,
-                    holdSentinelDuringCheck: false
+                    triggerContext: nil
                 )
                 if !stillGuarding {
                     break
@@ -391,7 +426,7 @@ final class WatchdogService {
     }
 
     /// 收到哨兵代理异常信号或 Clash 拓扑切换事件时，立即触发带防抖的上游出口复验（期间挂起新连接）
-    func triggerUrgentUpstreamVerify(reason: String, holdSentinel: Bool = true) {
+    func triggerUrgentUpstreamVerify(reason: String) {
         guard isGuardingActive, let preset = activePreset, let config = activeConfig else { return }
         let now = Date()
         if now.timeIntervalSince(lastUrgentVerifyAt) < 2.0 {
@@ -400,16 +435,20 @@ final class WatchdogService {
         lastUrgentVerifyAt = now
 
         let gen = guardGeneration
+        let token = holds.begin(.urgent)
+        onHoldSentinelRequested?(true)
         urgentVerifyTask?.cancel()
         urgentVerifyTask = Task { [weak self] in
             guard let self else { return }
-            _ = await self.runUpstreamVerificationWithRetry(
+            let passed = await self.runUpstreamVerificationWithRetry(
                 preset: preset,
                 blockedCountries: config.blockedCountries,
                 generation: gen,
-                triggerContext: reason,
-                holdSentinelDuringCheck: holdSentinel
+                triggerContext: reason
             )
+            if passed && self.holds.finish(.urgent, token: token) {
+                self.onHoldSentinelRequested?(false)
+            }
         }
     }
 
@@ -417,19 +456,9 @@ final class WatchdogService {
         preset: ProxyPreset,
         blockedCountries: [String],
         generation: UInt64,
-        triggerContext: String?,
-        holdSentinelDuringCheck: Bool
+        triggerContext: String?
     ) async -> Bool {
-        guard isGuardingActive, guardGeneration == generation else { return false }
-        if holdSentinelDuringCheck {
-            onHoldSentinelRequested?(true)
-        }
-        defer {
-            if holdSentinelDuringCheck && isGuardingActive && guardGeneration == generation {
-                onHoldSentinelRequested?(false)
-            }
-        }
-
+        guard !Task.isCancelled, isGuardingActive, guardGeneration == generation else { return false }
         let firstAttempt = await PreFlightChecker.verifyUpstreamExit(
             preset: preset,
             blockedCountries: blockedCountries
@@ -475,6 +504,8 @@ final class WatchdogService {
 
     func stopGuarding() {
         isGuardingActive = false
+        holds = VerificationHolds()
+        lastUrgentVerifyAt = .distantPast
         guardGeneration &+= 1
         probeTask?.cancel()
         probeTask = nil
@@ -749,16 +780,13 @@ final class WatchdogService {
            !lastInterfaceSignature.isEmpty, lastInterfaceSignature != interfaceSignature,
            let preset = activePreset, let config = activeConfig {
             let gen = guardGeneration
+            let token = holds.begin(.path)
+            onHoldSentinelRequested?(true)
             pathVerifyTask?.cancel()
             pathVerifyTask = Task { [weak self] in
-                guard let self else { return }
-                // 切网瞬间先由哨兵代理挂起新连接，复验通过后放行
-                self.onHoldSentinelRequested?(true)
+                guard let self, !Task.isCancelled, self.guardGeneration == gen else { return }
                 let probe = await PreFlightChecker.probeLocalPort(host: preset.proxyHost, port: preset.proxyPort, timeoutSec: 1.5)
-                guard !Task.isCancelled, self.isGuardingActive, self.guardGeneration == gen else {
-                    self.onHoldSentinelRequested?(false)
-                    return
-                }
+                guard !Task.isCancelled, self.isGuardingActive, self.guardGeneration == gen else { return }
                 if !probe.alive {
                     self.onTriggerKillSwitch?(
                         "网络切换后本地代理端口断连",
@@ -766,13 +794,15 @@ final class WatchdogService {
                     )
                     return
                 }
-                _ = await self.runUpstreamVerificationWithRetry(
+                let passed = await self.runUpstreamVerificationWithRetry(
                     preset: preset,
                     blockedCountries: config.blockedCountries,
                     generation: gen,
-                    triggerContext: "网络接口切换(\(interfaceSignature))",
-                    holdSentinelDuringCheck: true
+                    triggerContext: "网络接口切换(\(interfaceSignature))"
                 )
+                if passed && self.holds.finish(.path, token: token) {
+                    self.onHoldSentinelRequested?(false)
+                }
             }
         }
     }
