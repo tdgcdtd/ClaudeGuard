@@ -30,6 +30,7 @@ struct SocketAuditOutcome: Equatable, Sendable {
     var leaks: [SocketConnectionRecord]
     var auditFailedPids: [pid_t]
     var totalSocketsInspected: Int
+    var loopbackListenPorts: Set<Int> = []
 }
 
 enum SocketAuditor {
@@ -229,20 +230,20 @@ enum SocketAuditor {
         }
 
         // 将被审计进程自身建立的回环 LISTEN 端口自动加入 IPC 白名单，避免误杀进程内部通信，同时拦截 Clash 默认端口/其他地区端口
-        var effectiveAllowedPorts = allowedLoopbackPorts
-        if effectiveAllowedPorts != nil {
-            for rec in allRecords where rec.state.uppercased() == "LISTEN" && rec.localPort > 0 {
-                if isLoopbackHost(rec.localHost) || isWildcardOrUnspecifiedHost(rec.localHost) {
-                    effectiveAllowedPorts?.insert(rec.localPort)
-                }
+        var listenPorts: Set<Int> = []
+        for rec in allRecords where rec.state.uppercased() == "LISTEN" && rec.localPort > 0 {
+            if isLoopbackHost(rec.localHost) || isWildcardOrUnspecifiedHost(rec.localHost) {
+                listenPorts.insert(rec.localPort)
             }
         }
+        let effectiveAllowedPorts = allowedLoopbackPorts?.union(listenPorts)
 
         let leaks = allRecords.filter { isExternalLeak($0, allowedLoopbackPorts: effectiveAllowedPorts) }
         return SocketAuditOutcome(
             leaks: leaks,
             auditFailedPids: failedPids,
-            totalSocketsInspected: allRecords.count
+            totalSocketsInspected: allRecords.count,
+            loopbackListenPorts: listenPorts
         )
     }
 

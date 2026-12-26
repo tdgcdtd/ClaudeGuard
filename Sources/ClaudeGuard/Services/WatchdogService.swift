@@ -226,6 +226,7 @@ final class WatchdogService {
                         )
 
                     var derived: [DerivedChildProcessInfo] = []
+                    var childListenPorts: Set<Int> = []
                     var foundRing2Leak: (DerivedChildProcessInfo, SocketConnectionRecord)?
                     if snapshotConfig.auditDerivedChildProcesses {
                         derived = ProcessManager.findDerivedChildProcesses(
@@ -234,10 +235,15 @@ final class WatchdogService {
                             sessionNonce: sessionNonce
                         )
                         if !derived.isEmpty {
+                            // 将 Ring 1 Desktop 与 CLI 已建立的回环 LISTEN 端口加入 Ring 2 白名单，
+                            // 防止 Claude Desktop Code 模式派生子进程连接宿主本地 IPC 桥接端口被误杀
+                            let peerIpcPorts = ring1Audit.loopbackListenPorts.union(cliAudit.loopbackListenPorts)
+                            let childAllowedPorts = combinedChildAllowedPorts.union(peerIpcPorts)
                             let childAudit = SocketAuditor.auditProcessesWithStatus(
                                 pids: derived.map(\.pid),
-                                allowedLoopbackPorts: combinedChildAllowedPorts
+                                allowedLoopbackPorts: childAllowedPorts
                             )
+                            childListenPorts = childAudit.loopbackListenPorts
                             if let leak = childAudit.leaks.first,
                                let culprit = derived.first(where: { $0.pid == leak.pid }) {
                                 foundRing2Leak = (culprit, leak)
@@ -245,7 +251,39 @@ final class WatchdogService {
                         }
                     }
 
-                    return (procs, cliProcs, derived, rogue, cliConflict, ring1Audit, cliAudit, foundRing2Leak)
+                    // 同步允许 Ring 1 / CLI 连接 Ring 2 派生子进程自身的回环 LISTEN 端口（双向 IPC）
+                    let effectiveRing1Audit: SocketAuditOutcome
+                    let effectiveCliAudit: SocketAuditOutcome
+                    if !childListenPorts.isEmpty {
+                        let ring1AllowedWithChildren = desktopAllowedPorts
+                            .union(ring1Audit.loopbackListenPorts)
+                            .union(childListenPorts)
+                        effectiveRing1Audit = SocketAuditOutcome(
+                            leaks: ring1Audit.leaks.filter {
+                                SocketAuditor.isExternalLeak($0, allowedLoopbackPorts: ring1AllowedWithChildren)
+                            },
+                            auditFailedPids: ring1Audit.auditFailedPids,
+                            totalSocketsInspected: ring1Audit.totalSocketsInspected,
+                            loopbackListenPorts: ring1Audit.loopbackListenPorts
+                        )
+
+                        let cliAllowedWithChildren = cliAllowedPorts
+                            .union(cliAudit.loopbackListenPorts)
+                            .union(childListenPorts)
+                        effectiveCliAudit = SocketAuditOutcome(
+                            leaks: cliAudit.leaks.filter {
+                                SocketAuditor.isExternalLeak($0, allowedLoopbackPorts: cliAllowedWithChildren)
+                            },
+                            auditFailedPids: cliAudit.auditFailedPids,
+                            totalSocketsInspected: cliAudit.totalSocketsInspected,
+                            loopbackListenPorts: cliAudit.loopbackListenPorts
+                        )
+                    } else {
+                        effectiveRing1Audit = ring1Audit
+                        effectiveCliAudit = cliAudit
+                    }
+
+                    return (procs, cliProcs, derived, rogue, cliConflict, effectiveRing1Audit, effectiveCliAudit, foundRing2Leak)
                 }.value
 
                 guard !Task.isCancelled, self.isGuardingActive, self.guardGeneration == gen else { break }

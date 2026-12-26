@@ -165,6 +165,29 @@ struct ClaudeGuardCoreTests {
         #expect(leaks[0].remotePort == 443)
     }
 
+    @Test("跨环 IPC 放行：Ring 2 派生子进程连接 Ring 1 回环 LISTEN 端口不应误判为泄露")
+    func crossRingLoopbackIpcAllowed() {
+        let baseAllowed: Set<Int> = [17891]
+
+        // 模拟 Ring 1 (Claude Desktop Code 模式宿主) 在 127.0.0.1:54505 LISTEN
+        let ring1Listen = SocketAuditor.parseSocketNameField("127.0.0.1:54505 (LISTEN)", pid: 1000, proto: "TCP")!
+        let ring1ListenPorts: Set<Int> = [ring1Listen.localPort]
+
+        // 模拟 Ring 2 (claude 子进程) 连接宿主 IPC 端口 127.0.0.1:54505
+        let childToHostIpc = SocketAuditor.parseSocketNameField("127.0.0.1:54506->127.0.0.1:54505 (ESTABLISHED)", pid: 39402, proto: "TCP")!
+        // 未合并 Ring 1 LISTEN 端口前会被误判为泄露
+        #expect(SocketAuditor.isExternalLeak(childToHostIpc, allowedLoopbackPorts: baseAllowed))
+        // 合并 Ring 1 LISTEN 端口后放行
+        let childAllowed = baseAllowed.union(ring1ListenPorts)
+        #expect(!SocketAuditor.isExternalLeak(childToHostIpc, allowedLoopbackPorts: childAllowed))
+
+        // 越权连接 Clash 默认端口 7897 或另一地区端口 17892 仍必须拦截
+        let childToClashDefault = SocketAuditor.parseSocketNameField("127.0.0.1:54507->127.0.0.1:7897 (ESTABLISHED)", pid: 39402, proto: "TCP")!
+        #expect(SocketAuditor.isExternalLeak(childToClashDefault, allowedLoopbackPorts: childAllowed))
+        let childToWrongPreset = SocketAuditor.parseSocketNameField("127.0.0.1:54508->127.0.0.1:17892 (ESTABLISHED)", pid: 39402, proto: "TCP")!
+        #expect(SocketAuditor.isExternalLeak(childToWrongPreset, allowedLoopbackPorts: childAllowed))
+    }
+
     // MARK: - 4. 防自杀进程路径过滤、Chromium 尾部覆盖防御与 KERN_PROCARGS2 envp 解析
 
     @Test("防误杀进程识别逻辑：仅匹配 Claude Desktop，绝不误杀 ClaudeGuard 或终端 CLI")
