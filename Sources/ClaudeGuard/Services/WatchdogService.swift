@@ -238,7 +238,7 @@ final class WatchdogService {
                             allowedLoopbackPorts: desktopAllowedPorts
                         )
 
-                    let cliAudit = cliProcs.isEmpty
+                    var cliAudit = cliProcs.isEmpty
                         ? emptyAudit
                         : SocketAuditor.auditWithCLI(
                             pids: cliProcs.map(\.pid), cliPids: Set(cliProcs.map(\.pid)),
@@ -265,6 +265,7 @@ final class WatchdogService {
                                 allowedLoopbackPorts: childAllowedPorts
                             )
                             childListenPorts = childAudit.loopbackListenPorts
+                            cliAudit.describeUnverifiedPeers(childAudit.loopbackConnections, source: "派生进程")
                             let codePids = Set(derived.filter(\.isStampedDesktopCode).map(\.pid))
                             var childLeaks = childAudit.leaks
                             if !codePids.isEmpty && !procs.isEmpty &&
@@ -733,8 +734,8 @@ final class WatchdogService {
 
         if !hasProxy {
             onTriggerKillSwitch?(
-                "拦截到未通过 ClaudeGuard 的手动启动",
-                "PID \(pid) 缺少目标代理参数（\(targetHost):\(targetPort)），请通过 ClaudeGuard 启动"
+                "Desktop 启动时未核实目标代理参数",
+                "PID \(pid) \(args.isEmpty ? "未读到启动参数" : "代理参数缺失或不匹配")（\(targetHost):\(targetPort)），请通过 ClaudeGuard 启动"
             )
         } else if !isGuardingActive {
             // 非守护状态下手动带参启动亦不可放任无监管运行

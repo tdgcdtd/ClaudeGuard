@@ -20,26 +20,35 @@ struct OrcaHookEvidence {
 
     static func currentPort() -> Int? {
         let file = NSHomeDirectory() + "/Library/Application Support/orca/agent-hooks/endpoint.env"
+        guard let text = readMetadata(file, limit: 16384) else { return nil }
+        return parsePort(text)
+    }
+
+    static func readMetadata(_ file: String, limit: Int64) -> String? {
         let fd = open(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_uid == getuid(),
               info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o022 == 0,
-              (1...16384).contains(info.st_size) else { return nil }
+              (1...limit).contains(info.st_size) else { return nil }
         var bytes = [UInt8](repeating: 0, count: Int(info.st_size))
         let count = bytes.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
         guard count == bytes.count, let text = String(bytes: bytes, encoding: .utf8) else { return nil }
-        return parsePort(text)
+        return text
     }
 
     // 校验运行实例的 Apple Developer ID、团队和包名，不能仅凭进程名或配置文件认定。
     static func isSignedOrca(_ pid: pid_t) -> Bool {
+        let rule = #"identifier "com.stablyai.orca" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "6CX3WHS9HZ""#
+        return matchesSignature(pid, rule: rule)
+    }
+
+    static func matchesSignature(_ pid: pid_t, rule: String) -> Bool {
         var guest: SecCode?
         var requirement: SecRequirement?
         let flags = SecCSFlags(rawValue: 0)
         let attributes = [kSecGuestAttributePid as String: NSNumber(value: pid)] as CFDictionary
-        let rule = #"identifier "com.stablyai.orca" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "6CX3WHS9HZ""#
         guard SecCodeCopyGuestWithAttributes(nil, attributes, flags, &guest) == errSecSuccess, let guest,
               SecRequirementCreateWithString(rule as CFString, flags, &requirement) == errSecSuccess,
               let requirement else { return false }
@@ -72,7 +81,7 @@ struct OrcaHookEvidence {
 }
 
 extension SocketConnectionRecord {
-    fileprivate var isHookCandidate: Bool {
+    var isHookCandidate: Bool {
         proto == "TCP" && state == "ESTABLISHED" && localHost == "127.0.0.1"
             && remoteHost == "127.0.0.1" && (1...65535).contains(localPort)
             && remotePort != localPort
@@ -85,12 +94,13 @@ extension SocketConnectionRecord {
     var auditDetail: String {
         let remote = remoteHost ?? "?"
         let endpoint = remotePort.map(String.init) ?? "?"
-        return "PID \(pid) \(proto) \(state) 本端=\(localHost):\(localPort) 对端=\(remote):\(endpoint) | \(auditNote ?? "对端进程未核实")"
+        let listener = observedLocalListener ? " | 同一进程同时监听本端地址和端口" : ""
+        return "PID \(pid) \(proto) \(state) 本端=\(localHost):\(localPort) 对端=\(remote):\(endpoint) | \(auditNote ?? "对端进程未核实")\(listener)"
     }
 }
 
 extension SocketAuditOutcome {
-    mutating func verifyOrcaHook(cliPids: Set<pid_t>, reserved: Set<Int>, evidence: OrcaHookEvidence?) {
+    mutating func verifyOrcaHook(cliPids: Set<pid_t>, reserved: Set<Int>, evidence: OrcaHookEvidence?, configuredPort: Int? = nil) {
         var rejected: [SocketConnectionRecord] = []
         for var socket in leaks {
             guard cliPids.contains(socket.pid), socket.isHookCandidate, let port = socket.remotePort else {
@@ -107,7 +117,11 @@ extension SocketAuditOutcome {
                 }
                 socket.auditNote = "Orca 候选 PID \(evidence.pid)，未核实监听或反向连接"
             } else {
-                socket.auditNote = "未匹配已签名 Orca 的 Hook 端点"
+                if let configuredPort, configuredPort != port {
+                    socket.auditNote = "对端与 Orca Hook 配置端口 \(configuredPort) 不同，对端进程未核实"
+                } else {
+                    socket.auditNote = "未匹配已签名 Orca 的 Hook 端点"
+                }
             }
             rejected.append(socket)
         }
@@ -125,11 +139,25 @@ extension SocketAuditor {
         var reserved = Set(config.presets.map(\.proxyPort)).union([7890, 7897, 6768])
         if let sentinel { reserved.insert(sentinel) }
         if let controller = URL(string: config.clashControllerUrl)?.port { reserved.insert(controller) }
-        let evidence = OrcaHookEvidence.currentPort().flatMap { port -> OrcaHookEvidence? in
+        let configuredPort = OrcaHookEvidence.currentPort()
+        let evidence = configuredPort.flatMap { port -> OrcaHookEvidence? in
             guard !reserved.contains(port), candidates.contains(where: { $0.remotePort == port }) else { return nil }
             return OrcaHookEvidence.capture(port: port, bundles: bundles)
         }
-        outcome.verifyOrcaHook(cliPids: cliPids, reserved: reserved, evidence: evidence)
+        outcome.verifyOrcaHook(cliPids: cliPids, reserved: reserved, evidence: evidence, configuredPort: configuredPort)
+        if outcome.leaks.contains(where: { cliPids.contains($0.pid) && $0.isHookCandidate && $0.observedLocalListener }) {
+            if let configuredPort { reserved.insert(configuredPort) }
+            let teams = TeamIdentity.resolve(cliPids)
+            outcome.verifyTeamIPC(teams: teams, reserved: reserved)
+        }
+        if outcome.leaks.contains(where: { cliPids.contains($0.pid) && $0.isHookCandidate }) {
+            outcome.describeUnverifiedPeers(outcome.loopbackConnections, source: "受审计进程")
+            for (pid, id) in bundles where id == OrcaHookEvidence.bundleID {
+                if let peers = readSocketsViaLibproc(pid: pid) {
+                    outcome.describeUnverifiedPeers(peers, source: "Orca 候选进程")
+                }
+            }
+        }
         return outcome
     }
 }

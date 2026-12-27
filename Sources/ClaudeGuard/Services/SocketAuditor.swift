@@ -17,6 +17,7 @@ struct SocketConnectionRecord: Equatable, Sendable {
     var state: String
     var rawName: String
     var auditNote: String? = nil
+    var observedLocalListener = false
 
     var remoteDisplay: String {
         guard let remoteHost else { return rawName }
@@ -227,6 +228,14 @@ enum SocketAuditor {
         auditProcessesWithStatus(pids: pids, allowedLoopbackPorts: allowedLoopbackPorts).leaks
     }
 
+    // 只用于诊断，不凭监听记录判断连接方向或授予豁免。
+    static func hasMatchingListener(_ socket: SocketConnectionRecord, in records: [SocketConnectionRecord]) -> Bool {
+        records.contains {
+            $0.pid == socket.pid && $0.proto == "TCP" && $0.state == "LISTEN"
+                && $0.localHost == socket.localHost && $0.localPort == socket.localPort
+        }
+    }
+
     static func auditProcessesWithStatus(
         pids: [pid_t],
         allowedLoopbackPorts: Set<Int>? = nil
@@ -265,7 +274,10 @@ enum SocketAuditor {
         }
         let effectiveAllowedPorts = allowedLoopbackPorts?.union(listenPorts)
 
-        let leaks = allRecords.filter { isExternalLeak($0, allowedLoopbackPorts: effectiveAllowedPorts) }
+        var leaks = allRecords.filter { isExternalLeak($0, allowedLoopbackPorts: effectiveAllowedPorts) }
+        for i in leaks.indices where isEstablishedLoopback(leaks[i]) && listenPorts.contains(leaks[i].localPort) {
+            leaks[i].observedLocalListener = hasMatchingListener(leaks[i], in: allRecords)
+        }
         return SocketAuditOutcome(
             leaks: leaks,
             auditFailedPids: failedPids,

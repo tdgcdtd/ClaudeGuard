@@ -60,6 +60,21 @@ struct OrcaHookTests {
         #expect(audit.leaks.count == 1)
     }
 
+    @Test("临时端口仅记录同进程监听证据，不因此放行")
+    func temporaryPortDiagnostics() throws {
+        var pair = tcp(cli, "127.0.0.1:54455->127.0.0.1:54458 (ESTABLISHED)")
+        let local = tcp(cli, "127.0.0.1:54455 (LISTEN)")
+        let other = tcp(orca, local.rawName)
+        #expect(!SocketAuditor.hasMatchingListener(pair, in: [other, listener]))
+        pair.observedLocalListener = SocketAuditor.hasMatchingListener(pair, in: [local])
+        var audit = SocketAuditOutcome(leaks: [pair], auditFailedPids: [], totalSocketsInspected: 2)
+        audit.verifyOrcaHook(cliPids: [cli], reserved: [], evidence: nil, configuredPort: 50799)
+        let blocked = try #require(audit.leaks.first)
+        #expect(blocked.auditDetail.contains("同时监听"))
+        #expect(blocked.auditDetail.contains("配置端口 50799 不同"))
+        #expect(audit.verifiedHooks.isEmpty)
+    }
+
     @Test("只解析端口，配置不能执行或泄露到日志")
     func metadata() {
         #expect(OrcaHookEvidence.parsePort("ORCA_AGENT_HOOK_PORT=50799\nORCA_AGENT_HOOK_TOKEN=secret") == 50799)
@@ -109,7 +124,17 @@ struct OrcaHookTests {
         try #require(connected == 0)
         let pids = [getpid()]
         let before = SocketAuditor.auditProcesses(pids: pids, allowedLoopbackPorts: [])
-        try #require(before.contains { $0.remotePort == port })
+        let request = try #require(before.first { $0.remotePort == port })
+        // connect 返回时 Orca 可能尚未 accept。仅在测试准备阶段等候服务端可见。
+        let deadline = ProcessInfo.processInfo.systemUptime + 1
+        var ready = false
+        repeat {
+            let sockets = SocketAuditor.readSocketsViaLibproc(pid: owner) ?? []
+            ready = OrcaHookEvidence(port: port, pid: owner, sockets: sockets).verifies(request)
+            if ready { break }
+            usleep(5_000)
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        try #require(ready)
         let after = SocketAuditor.auditWithCLI(pids: pids, cliPids: Set(pids), allowed: [],
                                                config: .defaultConfig, bundles: bundles)
         #expect(after.verifiedHooks.contains { $0.remotePort == port })

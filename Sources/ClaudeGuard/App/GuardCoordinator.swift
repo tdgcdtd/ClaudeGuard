@@ -223,7 +223,7 @@ final class GuardCoordinator: ObservableObject {
             guard hookLogTimes[key] == nil else { continue }
             hookLogTimes[key] = now
             eventLogger.log(level: .info, presetName: config.activePreset.name,
-                            reason: "已核验 Claude CLI 与 Orca Hook 本机连接",
+                            reason: "已核验 Claude CLI 本机通信",
                             detail: "\(stage) | CLI \(record.auditDetail)")
         }
     }
@@ -625,11 +625,6 @@ final class GuardCoordinator: ObservableObject {
                     presetName: preset.name,
                     reason: "检测到 Claude Code CLI 启动，已自动接管实时守护",
                     detail: "CLI PID: \(stillAliveCli.map { String($0.pid) }.joined(separator: ", ")) | 代理 \(preset.socks5Endpoint)"
-                )
-                self.eventLogger.sendNotification(
-                    title: "🛡️ ClaudeGuard 已自动守护 Claude Code CLI",
-                    body: "已锁定出口 \(preset.name) (:\(preset.proxyPort))，实时审计直连与出口漂移",
-                    playSound: false
                 )
                 self.refreshRecentLogs()
             case .drifted(let reason, let detail):
