@@ -103,50 +103,62 @@ final class GuardCoordinator: ObservableObject {
             let allowedPorts = Set([activePreset.proxyPort] + currentConfig.allowedLocalIpcPorts)
             let allPids = running.map(\.pid) + runningCli.map(\.pid)
             let socketCheck = await Task.detached(priority: .utility) {
-                SocketAuditor.auditProcessesWithStatus(pids: allPids, allowedLoopbackPorts: allowedPorts)
+                SocketAuditor.auditWithCLI(pids: allPids, cliPids: Set(runningCli.map(\.pid)),
+                                           allowed: allowedPorts, config: currentConfig, bundles: bundleSnapshot)
             }.value
             if let leak = socketCheck.leaks.first {
                 triggerEmergencyKillSwitch(
-                    reason: "接管启动时发现直连外网 Socket",
-                    detail: "PID \(leak.pid) \(leak.proto) -> \(leak.remoteDisplay)"
+                    reason: "启动接管时检测到\(leak.auditReason)",
+                    detail: "启动接管 | \(leak.auditDetail)"
                 )
                 return
             }
 
+            logVerifiedHooks(socketCheck.verifiedHooks, stage: "启动接管")
             let checkReport = await PreFlightChecker.runFullCheck(
                 preset: activePreset,
                 config: currentConfig,
                 activeSentinelPort: nil,
                 bundleMap: bundleSnapshot
             )
-            self.report = checkReport
-            if checkReport.canPassGate {
-                enterGuardingState(
-                    preset: activePreset,
-                    config: currentConfig,
-                    effectiveHost: activePreset.proxyHost,
-                    effectivePort: activePreset.proxyPort,
-                    sentinelPort: nil,
-                    sessionNonce: nil,
-                    controlledPidCount: running.count,
-                    cliPidCount: runningCli.count
-                )
-                self.eventLogger.log(
-                    level: .info,
-                    presetName: activePreset.name,
-                    reason: running.isEmpty ? "接管运行中的 Claude Code CLI 进程" : "接管运行中的受控 Claude 进程",
-                    detail: "Desktop 进程 \(running.count)，CLI 进程 \(runningCli.count)"
-                )
-            } else {
-                triggerEmergencyKillSwitch(
-                    reason: "启动接管时发现代理环境异常",
-                    detail: checkReport.firstFailureSummary ?? "环境体检未通过"
-                )
-            }
+            applyStartupReport(checkReport, currentConfig: currentConfig,
+                               desktopCount: running.count, cliCount: runningCli.count)
             return
         }
 
         await runPreFlightCheck(manualUnlock: false, preserveErrorBanner: hasCorruptConfigOnDisk)
+    }
+
+    // 异步体检期间可能已熔断、休眠或由其他路径接管。旧结果不能覆盖新状态。
+    func applyStartupReport(_ checkReport: PreFlightReport, currentConfig: AppConfig,
+                            desktopCount: Int, cliCount: Int) {
+        guard !phase.isLocked, !phase.isGuarding, !phase.isFrozen, phase != .wakingUp,
+              !isBusyStopping else { return }
+        let activePreset = currentConfig.activePreset
+        self.report = checkReport
+        if checkReport.canPassGate {
+            enterGuardingState(
+                preset: activePreset,
+                config: currentConfig,
+                effectiveHost: activePreset.proxyHost,
+                effectivePort: activePreset.proxyPort,
+                sentinelPort: nil,
+                sessionNonce: nil,
+                controlledPidCount: desktopCount,
+                cliPidCount: cliCount
+            )
+            self.eventLogger.log(
+                level: .info,
+                presetName: activePreset.name,
+                reason: desktopCount == 0 ? "接管运行中的 Claude Code CLI 进程" : "接管运行中的受控 Claude 进程",
+                detail: "Desktop 进程 \(desktopCount)，CLI 进程 \(cliCount)"
+            )
+        } else {
+            triggerEmergencyKillSwitch(
+                reason: "启动接管时发现代理环境异常",
+                detail: checkReport.firstFailureSummary ?? "环境体检未通过"
+            )
+        }
     }
 
     private func enterGuardingState(
@@ -199,7 +211,28 @@ final class GuardCoordinator: ObservableObject {
         launchAwaitingResume = nil
     }
 
+    // 只合并重复日志，连接证据每轮重新核实。
+    private var hookLogTimes: [String: Date] = [:]
+
+    private func logVerifiedHooks(_ records: [SocketConnectionRecord], stage: String) {
+        guard !records.isEmpty else { return }
+        let now = Date()
+        hookLogTimes = hookLogTimes.filter { now.timeIntervalSince($0.value) < 60 }
+        for record in records {
+            let key = "\(record.pid)/\(record.remoteDisplay)/\(record.auditNote ?? "")"
+            guard hookLogTimes[key] == nil else { continue }
+            hookLogTimes[key] = now
+            eventLogger.log(level: .info, presetName: config.activePreset.name,
+                            reason: "已核验 Claude CLI 与 Orca Hook 本机连接",
+                            detail: "\(stage) | CLI \(record.auditDetail)")
+        }
+    }
+
     private func bindCallbacks() {
+        watchdog.onVerifiedHooks = { [weak self] records in
+            self?.logVerifiedHooks(records, stage: "运行巡检")
+        }
+
         watchdog.onTriggerKillSwitch = { [weak self] reason, detail in
             self?.triggerEmergencyKillSwitch(reason: reason, detail: detail)
         }
@@ -495,10 +528,11 @@ final class GuardCoordinator: ObservableObject {
         let currentConfig = config
         let preset = currentConfig.activePreset
 
-        if phase.isLocked {
+        if case .killSwitchLocked(let reason, _, let since) = phase {
+            let pids = cliProcs.map { String($0.pid) }.joined(separator: ", ")
             triggerEmergencyKillSwitch(
-                reason: "熔断锁定期间拦截到启动 Claude Code CLI",
-                detail: "检测到 CLI PID \(cliProcs.map { String($0.pid) }.joined(separator: ", "))，请先点击「重新体检」解锁"
+                reason: "锁定期间拒绝新 CLI 启动",
+                detail: "CLI PID \(pids) | 启动策略拦截，未判定新连接 | 首次锁定 \(since.formatted())（\(reason)），请先点击「重新体检」解锁"
             )
             return
         }
@@ -539,17 +573,20 @@ final class GuardCoordinator: ObservableObject {
             guard let self, !self.isBusyStopping, !self.phase.isGuarding, !self.phase.isLocked else { return }
 
             let allowedPorts = Set([preset.proxyPort] + currentConfig.allowedLocalIpcPorts)
+            let bundles = ProcessManager.snapshotRunningBundleIds()
             let socketAudit = await Task.detached(priority: .userInitiated) {
-                SocketAuditor.auditProcessesWithStatus(pids: cliProcs.map(\.pid), allowedLoopbackPorts: allowedPorts)
+                SocketAuditor.auditWithCLI(pids: cliProcs.map(\.pid), cliPids: Set(cliProcs.map(\.pid)),
+                                           allowed: allowedPorts, config: currentConfig, bundles: bundles)
             }.value
             if let leak = socketAudit.leaks.first {
                 self.triggerEmergencyKillSwitch(
-                    reason: "接管 Claude Code CLI 时发现直连外网 Socket",
-                    detail: "CLI PID \(leak.pid) \(leak.proto) -> \(leak.remoteDisplay)"
+                    reason: "接管 Claude Code CLI 时检测到\(leak.auditReason)",
+                    detail: "空闲接管 | CLI \(leak.auditDetail)"
                 )
                 return
             }
 
+            self.logVerifiedHooks(socketAudit.verifiedHooks, stage: "空闲接管")
             let portProbe = await PreFlightChecker.probeLocalPort(host: preset.proxyHost, port: preset.proxyPort, timeoutSec: 1.5)
             guard portProbe.alive else {
                 self.triggerEmergencyKillSwitch(
@@ -965,7 +1002,7 @@ final class GuardCoordinator: ObservableObject {
 
         let appPath = config.claudeAppPath
         let presetName = config.activePreset.name
-        let bundleSnapshot = ProcessManager.snapshotRunningBundleIds()
+        let bundleSnapshot = runtime.monitorSystem ? ProcessManager.snapshotRunningBundleIds() : [:]
 
         // 重新枚举 Desktop，避免按休眠前缓存的裸 PID 终止已复用的进程。
         frozenPids = []
@@ -988,7 +1025,10 @@ final class GuardCoordinator: ObservableObject {
         activateSavedConfig()
         // P0 修复：同步重置旧体检报告，杜绝旧 canPassGate 残留绕过熔断锁
         report = PreFlightReport.initial(presetId: config.activePreset.id)
-        phase = .killSwitchLocked(reason: reason, detail: fullDetail, triggeredAt: Date())
+        // 锁定期间再次拦截仍执行原清理，保留首次熔断的诊断和时间。
+        if !phase.isLocked {
+            phase = .killSwitchLocked(reason: reason, detail: fullDetail, triggeredAt: Date())
+        }
         statusErrorBanner = "\(reason)：\(fullDetail)"
 
         eventLogger.log(
@@ -997,7 +1037,7 @@ final class GuardCoordinator: ObservableObject {
             reason: reason,
             detail: fullDetail
         )
-        eventLogger.triggerKillSwitchAlert(reason: reason, detail: detail)
+        if runtime.monitorSystem { eventLogger.triggerKillSwitchAlert(reason: reason, detail: detail) }
         refreshRecentLogs()
     }
 

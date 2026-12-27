@@ -285,4 +285,47 @@ struct CoordinatorFlowTests {
         #expect(f.syncs == [config.activePreset.proxyPort])
         #expect(f.store.load().lastLaunchedDesktopPresetId == config.activePreset.id)
     }
+
+    @Test("晚返回的启动体检不能覆盖熔断锁或已接管的会话")
+    func staleStartupReport() throws {
+        let f = try FlowFixture()
+        defer { f.clean() }
+        let app = f.makeCoordinator()
+        var passed = app.report
+        for i in passed.items.indices { passed.items[i].status = .passed }
+        passed.completedAt = Date()
+        try #require(passed.canPassGate)
+        let lock = GuardPhase.killSwitchLocked(reason: "接管期间熔断", detail: "", triggeredAt: Date())
+        app.phase = lock
+        app.applyStartupReport(passed, currentConfig: app.config, desktopCount: 0, cliCount: 1)
+        #expect(app.phase == lock)
+        #expect(!app.report.canPassGate)
+        app.phase = .checking
+        app.applyStartupReport(passed, currentConfig: app.config, desktopCount: 0, cliCount: 1)
+        let active = app.phase
+        #expect(active.isGuarding)
+        app.applyStartupReport(passed, currentConfig: app.config, desktopCount: 2, cliCount: 0)
+        #expect(app.phase == active)
+    }
+
+    @Test("锁定后再次启动 CLI 仍被拦截，保留首次原因，手动复检后恢复")
+    func lockedRetry() async throws {
+        let f = try FlowFixture()
+        defer { f.clean() }
+        let app = f.makeCoordinator()
+        let initial = GuardPhase.killSwitchLocked(reason: "首次本机端口拦截", detail: "旧连接", triggeredAt: Date())
+        app.phase = initial
+        f.cli = true
+        let cli = ClaudeCliProcessInfo(pid: 932, executablePath: "/example/claude", arguments: ["secret"],
+            environment: ["TOKEN": "secret"], isNodeHosted: false, startTimeSec: 1)
+        app.watchdog.onClaudeCliDetected?([cli])
+        #expect(!f.cli)
+        #expect(app.phase == initial)
+        let logs = app.eventLogger.readRecentLogs()
+        #expect(logs.contains("启动策略拦截"))
+        #expect(logs.contains("首次本机端口拦截"))
+        #expect(!logs.contains("secret"))
+        await app.runPreFlightCheck(manualUnlock: true)
+        #expect(app.phase == .readySafe)
+    }
 }

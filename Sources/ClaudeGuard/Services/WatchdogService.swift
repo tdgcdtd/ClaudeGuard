@@ -59,6 +59,7 @@ final class WatchdogService {
     var onProcessCountUpdated: ((_ ring1Count: Int, _ cliCount: Int, _ ring2Count: Int) -> Void)?
     var onIpVerifiedUpdated: ((_ date: Date) -> Void)?
     var onDerivedChildLeakHandled: ((_ child: DerivedChildProcessInfo, _ leak: SocketConnectionRecord) -> Void)?
+    var onVerifiedHooks: (([SocketConnectionRecord]) -> Void)?
     var onClaudeCliDetected: ((_ cliProcesses: [ClaudeCliProcessInfo]) -> Void)?
     var onHoldSentinelRequested: ((_ hold: Bool) -> Void)?
     var onWillSleepAction: (() -> Void)?
@@ -239,9 +240,10 @@ final class WatchdogService {
 
                     let cliAudit = cliProcs.isEmpty
                         ? emptyAudit
-                        : SocketAuditor.auditProcessesWithStatus(
-                            pids: cliProcs.map(\.pid),
-                            allowedLoopbackPorts: cliAllowedPorts
+                        : SocketAuditor.auditWithCLI(
+                            pids: cliProcs.map(\.pid), cliPids: Set(cliProcs.map(\.pid)),
+                            allowed: cliAllowedPorts, config: snapshotConfig,
+                            bundles: bundleSnapshot, sentinel: effectiveProxyPort
                         )
 
                     var derived: [DerivedChildProcessInfo] = []
@@ -312,7 +314,8 @@ final class WatchdogService {
                             },
                             auditFailedPids: cliAudit.auditFailedPids,
                             totalSocketsInspected: cliAudit.totalSocketsInspected,
-                            loopbackListenPorts: cliAudit.loopbackListenPorts
+                            loopbackListenPorts: cliAudit.loopbackListenPorts,
+                            verifiedHooks: cliAudit.verifiedHooks
                         )
                     } else {
                         effectiveRing1Audit = ring1Audit
@@ -344,16 +347,16 @@ final class WatchdogService {
 
                 if let firstLeak = auditResult.ring1Audit.leaks.first {
                     self.onTriggerKillSwitch?(
-                        "检测到 Claude Desktop 直连外网或越权端口 Socket",
-                        "PID \(firstLeak.pid) \(firstLeak.proto) -> \(firstLeak.remoteDisplay)"
+                        "Claude Desktop 检测到\(firstLeak.auditReason)",
+                        "运行巡检 | \(firstLeak.auditDetail)"
                     )
                     break
                 }
 
                 if let cliLeak = auditResult.cliAudit.leaks.first {
                     self.onTriggerKillSwitch?(
-                        "检测到 Claude Code CLI 直连外网或越权端口 Socket",
-                        "CLI PID \(cliLeak.pid) \(cliLeak.proto) -> \(cliLeak.remoteDisplay)"
+                        "Claude Code CLI 检测到\(cliLeak.auditReason)",
+                        "运行巡检 | CLI \(cliLeak.auditDetail)"
                     )
                     break
                 }
@@ -388,6 +391,10 @@ final class WatchdogService {
                         "PID \(rogue.pid) 未携带目标代理参数，请通过 ClaudeGuard 启动"
                     )
                     break
+                }
+
+                if !auditResult.cliAudit.verifiedHooks.isEmpty && auditResult.ring2Leak == nil {
+                    self.onVerifiedHooks?(auditResult.cliAudit.verifiedHooks)
                 }
 
                 // Ring 2 派生子进程（MCP/Cowork/工具）泄露分级处置

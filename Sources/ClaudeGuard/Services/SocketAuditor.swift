@@ -16,6 +16,7 @@ struct SocketConnectionRecord: Equatable, Sendable {
     var remotePort: Int?
     var state: String
     var rawName: String
+    var auditNote: String? = nil
 
     var remoteDisplay: String {
         guard let remoteHost else { return rawName }
@@ -32,6 +33,7 @@ struct SocketAuditOutcome: Equatable, Sendable {
     var totalSocketsInspected: Int
     var loopbackListenPorts: Set<Int> = []
     var loopbackConnections: [SocketConnectionRecord] = []
+    var verifiedHooks: [SocketConnectionRecord] = []
 }
 
 enum SocketAuditor {
@@ -274,7 +276,7 @@ enum SocketAuditor {
     }
 
     /// 修复：Darwin proc_pidinfo 失败时返回 0 并设置 errno（从不返回 -1），需依据 errno 触发 lsof 回退；缓冲区满时自动扩容重试
-    private static func readSocketsViaLibproc(pid: pid_t) -> [SocketConnectionRecord]? {
+    static func readSocketsViaLibproc(pid: pid_t) -> [SocketConnectionRecord]? {
         errno = 0
         let initialBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
         if initialBytes <= 0 {
