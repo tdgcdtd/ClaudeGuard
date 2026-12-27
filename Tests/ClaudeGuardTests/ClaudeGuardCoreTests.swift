@@ -368,15 +368,15 @@ struct ClaudeGuardCoreTests {
         #expect(parsedV6.target?.port == 443)
     }
 
-    @Test("LocalSentinelProxy 本地回环端口绑定、Hold 闸门与 0ms 物理断闸")
+    @Test("LocalSentinelProxy 本地回环端口绑定、Hold 闸门与 断流")
     func localSentinelProxyLifecycle() async throws {
         let proxy = LocalSentinelProxy()
         let port = try await proxy.start(upstreamHost: "127.0.0.1", upstreamPort: 17892, blockIpv6Targets: true)
         #expect((1024...65535).contains(port))
         #expect(proxy.listeningPort == port)
 
-        proxy.setHoldMode(true)
-        proxy.setHoldMode(false)
+        proxy.hold()
+        #expect(proxy.authorize(after: proxy.verificationID))
         proxy.shutGateImmediately()
         #expect(proxy.listeningPort == nil)
     }
@@ -465,12 +465,12 @@ struct ClaudeGuardCoreTests {
         // v2.0 新增字段均应安全回退默认值
         #expect(decoded.useLocalSentinelProxy == true)
         #expect(decoded.blockOnIpv6Leak == true)
-        #expect(decoded.freezeDesktopOnSleep == true)
+        #expect(decoded.freezeDesktopOnSleep == false)
         #expect(decoded.auditDerivedChildProcesses == true)
-        #expect(decoded.killClaudeOnChildLeak == false)
-        #expect(decoded.guardClaudeCli == true)
-        #expect(decoded.syncClaudeCliProxy == true)
-        #expect(decoded.killCliOnSleep == true)
+        #expect(decoded.killClaudeOnChildLeak == true)
+        #expect(decoded.guardClaudeCli == false)
+        #expect(decoded.syncClaudeCliProxy == false)
+        #expect(decoded.killCliOnSleep == false)
         // 重复 ID 必须自动去重
         #expect(decoded.presets.count == 2)
         #expect(decoded.presets[0].id == "jp-static")
@@ -521,7 +521,7 @@ struct ClaudeGuardCoreTests {
                 PreFlightItemResult(kind: .regionPolicy, status: .passed, summary: "OK", detail: "", latencyMs: nil, hasResidualClaudeProcess: false, checkedAt: Date()),
                 PreFlightItemResult(kind: .dnsAndIpv6, status: .passed, summary: "OK", detail: "", latencyMs: nil, hasResidualClaudeProcess: false, checkedAt: Date()),
                 PreFlightItemResult(kind: .processAndTimezone, status: .warning, summary: "时区不同", detail: "", latencyMs: nil, hasResidualClaudeProcess: false, checkedAt: Date()),
-                PreFlightItemResult(kind: .anthropicTls, status: .passed, summary: "OK", detail: "", latencyMs: 120, hasResidualClaudeProcess: false, checkedAt: Date())
+                PreFlightItemResult(kind: .neutralTls, status: .passed, summary: "OK", detail: "", latencyMs: 120, hasResidualClaudeProcess: false, checkedAt: Date())
             ],
             completedAt: Date()
         )
@@ -581,49 +581,22 @@ struct ClaudeGuardCoreTests {
         #expect(String(data: sliced, encoding: .utf8) != nil)
     }
 
-    @Test("SafeLauncher 严格 RFC 4122 UUID 校验与本地策略库写入/完整性验证")
-    func claudeLocalConfigLibrarySyncAndIntegrity() throws {
-        // 36 个短横线绝不能通过 UUID 校验
-        #expect(!SafeLauncher.isValidLowercaseConfigId(String(repeating: "-", count: 36)))
-        #expect(!SafeLauncher.isValidLowercaseConfigId("550E8400-E29B-41D4-A716-446655440000"))
-        #expect(SafeLauncher.isValidLowercaseConfigId("550e8400-e29b-41d4-a716-446655440000"))
-
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ClaudeConfigLibTest-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let jpPreset = AppConfig.defaultPresets[0]
-        try SafeLauncher.syncClaudeLocalConfigLibrary(preset: jpPreset, supportsHttpProxy: true, configLibraryDir: tempDir)
-
-        let metaData = try Data(contentsOf: tempDir.appendingPathComponent("_meta.json"))
-        let meta = try #require(try JSONSerialization.jsonObject(with: metaData) as? [String: Any])
-        let appliedId = try #require(meta["appliedId"] as? String)
-        #expect(SafeLauncher.isValidLowercaseConfigId(appliedId))
-
-        let cfgURL = tempDir.appendingPathComponent("\(appliedId).json")
-        var cfg = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: cfgURL)) as? [String: Any])
-        #expect(cfg["disableAutoUpdates"] as? Bool == true)
-        #expect(cfg["egressProxyUrl"] as? String == "http://127.0.0.1:17892")
-        #expect(SafeLauncher.verifyClaudeLocalConfigLibraryIntegrity(expectedProxyHost: "127.0.0.1", expectedProxyPort: 17892, configLibraryDir: tempDir))
-
-        // 模拟已有用户字段，切换到 US 预设再次同步应保留自定义字段且更新 egressProxyUrl
-        cfg["customUserFlag"] = "keep-me"
-        try JSONSerialization.data(withJSONObject: cfg, options: [.prettyPrinted]).write(to: cfgURL)
-
-        let usPreset = AppConfig.defaultPresets[1]
-        try SafeLauncher.syncClaudeLocalConfigLibrary(preset: usPreset, supportsHttpProxy: true, configLibraryDir: tempDir)
-
-        let meta2 = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: tempDir.appendingPathComponent("_meta.json"))) as? [String: Any])
-        #expect(meta2["appliedId"] as? String == appliedId)
-
-        let cfg2 = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: cfgURL)) as? [String: Any])
-        #expect(cfg2["disableAutoUpdates"] as? Bool == true)
-        #expect(cfg2["egressProxyUrl"] as? String == "http://127.0.0.1:17891")
-        #expect(cfg2["customUserFlag"] as? String == "keep-me")
-        #expect(SafeLauncher.verifyClaudeLocalConfigLibraryIntegrity(expectedProxyHost: "127.0.0.1", expectedProxyPort: 17891, configLibraryDir: tempDir))
-
-        // 若外部篡改了端口，完整性校验必须立即报错
-        #expect(!SafeLauncher.verifyClaudeLocalConfigLibraryIntegrity(expectedProxyHost: "127.0.0.1", expectedProxyPort: 17892, configLibraryDir: tempDir))
+    @Test("桌面端和 CLI 均通过受限端口启动，消除继承的代理与绕过规则")
+    func sessionEnvironment() throws {
+        let nonce = UUID().uuidString
+        let env = try SafeLauncher.environment(port: 34567, nonce: nonce,
+            inheriting: ["hTtP_pRoXy":"leak", "NO_PROXY":"*", "ALL_PROXY":"socks5://remote.invalid", "PATH":"/bin"])
+        #expect(env["hTtP_pRoXy"] == nil)
+        #expect(env["PATH"] == "/bin")
+        #expect(env["NO_PROXY"] == "127.0.0.1,localhost,::1")
+        for key in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
+            #expect(env[key] == "http://127.0.0.1:34567")
+        }
+        #expect(env[ProcessManager.sessionEnvKey] == nonce)
+        #expect(env["ALL_PROXY"] == "socks5h://127.0.0.1:34567")
+        #expect(throws: (any Error).self) { try SafeLauncher.profile(port: 0) }
+        #expect(throws: (any Error).self) { try SafeLauncher.profile(port: 65536) }
+        #expect(try SafeLauncher.profile(port: 34567).contains("localhost:34567"))
     }
 
     @Test("SafeQuitReport 残留判定与 Ring 2 衍生子进程零误杀保护")
@@ -648,9 +621,9 @@ struct ClaudeGuardCoreTests {
         #expect(!residualReport.isCompletelyClean)
 
         // 空 nonce 或不存在的随机 nonce 绝不能误杀当前进程或任何无关进程
-        #expect(ProcessManager.cleanupDerivedSessionChildren(sessionNonce: nil, graceMs: 0).isEmpty)
-        #expect(ProcessManager.cleanupDerivedSessionChildren(sessionNonce: "   ", graceMs: 0).isEmpty)
-        let unmatched = ProcessManager.cleanupDerivedSessionChildren(sessionNonce: "non-existent-\(UUID().uuidString)", graceMs: 0)
+        #expect(SessionChild.terminate(session: nil, frozen: []).isEmpty)
+        #expect(SessionChild.terminate(session: "   ", frozen: []).isEmpty)
+        let unmatched = SessionChild.terminate(session: "non-existent-\(UUID().uuidString)", frozen: [])
         #expect(unmatched.isEmpty)
     }
 
@@ -754,52 +727,9 @@ struct ClaudeGuardCoreTests {
         #expect(crossRegionConflict != nil)
     }
 
-    @Test("ClaudeCliGuard 无损代理锁同步与 Orca 后台轮询风险检测")
-    func claudeCliGuardSyncAndOrcaCheck() throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ClaudeCliGuardTest-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-
-        let settingsURL = tempDir.appendingPathComponent("settings.json")
-        let jpPreset = AppConfig.defaultPresets[0]
-        let usPreset = AppConfig.defaultPresets[1]
-
-        // 初始文件缺失
-        if case .missingFile = ClaudeCliGuard.inspectSettingsProxy(for: jpPreset, settingsURL: settingsURL) {
-            // expected
-        } else {
-            Issue.record("Expected .missingFile when settings.json does not exist")
-        }
-
-        // 先写入用户已有 hooks 与自定义 env，验证无损同步不会丢失原字段
-        let initialObj: [String: Any] = [
-            "hooks": ["Notification": [["command": "echo hi"]]],
-            "env": ["CUSTOM_USER_TOKEN": "keep-123"]
-        ]
-        try JSONSerialization.data(withJSONObject: initialObj, options: [.prettyPrinted]).write(to: settingsURL)
-
-        try ClaudeCliGuard.syncSettingsProxy(for: usPreset, settingsURL: settingsURL)
-        #expect(ClaudeCliGuard.inspectSettingsProxy(for: usPreset, settingsURL: settingsURL) == .synced(proxyUrl: "http://127.0.0.1:17891"))
-        #expect(!ClaudeCliGuard.inspectSettingsProxy(for: jpPreset, settingsURL: settingsURL).isSynced)
-
-        let savedRoot = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any])
-        #expect(savedRoot["hooks"] != nil)
-        let savedEnv = try #require(savedRoot["env"] as? [String: Any])
-        #expect(savedEnv["CUSTOM_USER_TOKEN"] as? String == "keep-123")
-        #expect(savedEnv["HTTPS_PROXY"] as? String == "http://127.0.0.1:17891")
-        #expect(savedEnv["https_proxy"] as? String == "http://127.0.0.1:17891")
-
-        // Orca 后台轮询检测
-        let orcaDir = tempDir.appendingPathComponent("orca", isDirectory: true)
-        try FileManager.default.createDirectory(at: orcaDir, withIntermediateDirectories: true)
-        let orcaSettings = orcaDir.appendingPathComponent("settings.json")
-
-        try #"{"claudeOAuthUsageEnabled": true}"#.data(using: .utf8)!.write(to: orcaSettings)
-        let detected = try #require(ClaudeCliGuard.detectOrcaUnsafePollingFile(searchDirectories: [orcaDir]))
-        #expect(URL(fileURLWithPath: detected).resolvingSymlinksInPath().path == orcaSettings.resolvingSymlinksInPath().path)
-
-        try #"{"claudeOAuthUsageEnabled": false}"#.data(using: .utf8)!.write(to: orcaSettings)
-        #expect(ClaudeCliGuard.detectOrcaUnsafePollingFile(searchDirectories: [orcaDir]) == nil)
+    @Test("受管启动拒绝无效的会话标记或端口")
+    func invalidLaunch() {
+        #expect(throws: (any Error).self) { try SafeLauncher.environment(port: 1, nonce: "") }
+        #expect(throws: (any Error).self) { try SafeLauncher.environment(port: -1, nonce: UUID().uuidString) }
     }
 }

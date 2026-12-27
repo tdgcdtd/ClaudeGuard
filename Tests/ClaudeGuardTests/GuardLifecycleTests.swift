@@ -36,7 +36,7 @@ struct GuardLifecycleTests {
             for _ in 0..<100 where process.isRunning { usleep(10_000) }
             try #require(!process.isRunning)
             #expect(process.terminationReason == .uncaughtSignal)
-            #expect(process.terminationStatus == SIGKILL)
+            #expect(process.terminationStatus == SIGTERM)
         }
     }
 

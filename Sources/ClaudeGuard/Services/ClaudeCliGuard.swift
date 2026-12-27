@@ -1,136 +1,98 @@
+import AppKit
+import Darwin
 import Foundation
 
-enum ClaudeCliProxyStatus: Equatable, Sendable {
-    case synced(proxyUrl: String)
-    case mismatched(actual: String?, expected: String)
-    case missingFile(expected: String)
-    case unreadable(String)
+/// CLI 主动加入本次会话。普通 claude 命令及 Orca 等第三方进程不在保护范围内。
+@MainActor
+final class ClaudeCliGuard {
+    private let gate = LocalSentinelProxy()
+    private let monitor = WatchdogService()
+    private let watcher = ClashControllerWatcher()
+    private var child: ManagedProcess?
+    private var interrupted = false
 
-    var isSynced: Bool {
-        if case .synced = self { return true }
-        return false
-    }
-}
-
-enum ClaudeCliGuard {
-    static func defaultSettingsURL() -> URL {
-        URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
-            .appendingPathComponent(".claude", isDirectory: true)
-            .appendingPathComponent("settings.json", isDirectory: false)
-    }
-
-    static func expectedHttpProxyUrl(for preset: ProxyPreset) -> String {
-        "http://\(preset.proxyHost):\(preset.proxyPort)"
-    }
-
-    /// 检查 ~/.claude/settings.json 中的代理配置是否与目标预设 100% 一致
-    static func inspectSettingsProxy(
-        for preset: ProxyPreset,
-        settingsURL: URL? = nil
-    ) -> ClaudeCliProxyStatus {
-        let url = settingsURL ?? defaultSettingsURL()
-        let expected = expectedHttpProxyUrl(for: preset)
-
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            return .missingFile(expected: expected)
+    static func resolveCLI() throws -> URL {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let candidates = [home + "/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"]
+        guard let path = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            throw LaunchFailure("未找到 claude，请检查 ~/.local/bin、/opt/homebrew/bin 或 /usr/local/bin")
         }
+        return URL(fileURLWithPath: path).resolvingSymlinksInPath()
+    }
 
+    private func abort(_ message: String) {
+        guard !interrupted else { return }
+        interrupted = true
+        gate.shutGateImmediately()
+        monitor.stopGuarding()
+        watcher.stop()
+        child?.signal(SIGTERM)
+        FileHandle.standardError.write(Data(("ClaudeGuard · " + EventLogger.redact(message) + "\n").utf8))
+    }
+
+    func run(arguments: [String]) async -> Int32 {
+        defer {
+            gate.shutGateImmediately()
+            monitor.stopGuarding()
+            watcher.stop()
+        }
         do {
-            let data = try Data(contentsOf: url)
-            guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return .unreadable("JSON 根节点不是对象")
+            let executable = try Self.resolveCLI()
+            let loaded = ConfigStore().loadWithDiagnostics()
+            guard loaded.errorMessage == nil else { throw LaunchFailure("配置不可用，拒绝启动") }
+            let config = loaded.config
+            let preset = config.activePreset
+            guard !config.requiresCrossRegionConfirmation(for: preset.id) else {
+                throw LaunchFailure("地区已变更，请先在桌面端确认新预设")
             }
-            guard let env = root["env"] as? [String: Any] else {
-                return .mismatched(actual: nil, expected: expected)
+            if preset.strictTimezoneCheck, !preset.expectedTimezone.isEmpty,
+               TimeZone.autoupdatingCurrent.identifier != preset.expectedTimezone {
+                throw LaunchFailure("时区不符合预设")
             }
-
-            let httpsLower = (env["https_proxy"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let httpsUpper = (env["HTTPS_PROXY"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let httpLower = (env["http_proxy"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let httpUpper = (env["HTTP_PROXY"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-
-            if httpsLower == expected,
-               httpsUpper == expected,
-               httpLower == expected,
-               httpUpper == expected {
-                return .synced(proxyUrl: expected)
+            monitor.installSystemListeners(initialConfig: config, sentinel: gate)
+            monitor.onWillSleepAction = { [weak self] in self?.abort("进入休眠，已停止 CLI 转发") }
+            monitor.onDidWakeAction = { [weak self] in self?.abort("唤醒后请重新启动受管 CLI") }
+            monitor.onTriggerKillSwitch = { [weak self] reason, _ in self?.abort(reason) }
+            gate.onSecurityEvent = { [weak self, weak gate] event in
+                if case .upstreamAnomaly = event {
+                    gate?.hold()
+                    Task { @MainActor in self?.monitor.triggerUrgentUpstreamVerify(reason: "上游连接异常") }
+                }
             }
-
-            let actual = httpsLower ?? httpsUpper ?? httpLower ?? httpUpper
-            return .mismatched(actual: actual, expected: expected)
+            let port = try await gate.start(upstreamHost: preset.proxyHost, upstreamPort: preset.proxyPort)
+            let id = gate.verificationID
+            let verified = await PreFlightChecker.verifyUpstreamExit(preset: preset, blockedCountries: config.blockedCountries)
+            guard case .matched = verified, !interrupted, gate.authorize(after: id) else {
+                throw LaunchFailure("出口验证失败或网络已变化，未运行 claude")
+            }
+            let launched = try SafeLauncher.spawn(executable: executable, arguments: arguments, port: port,
+                                                   nonce: UUID().uuidString.lowercased())
+            child = launched
+            monitor.startGuarding(config: config, process: launched)
+            watcher.onTopologyChanged = { [weak self, weak gate] _ in
+                gate?.hold()
+                Task { @MainActor in self?.monitor.triggerUrgentUpstreamVerify(reason: "代理组变化") }
+            }
+            if !config.clashControllerUrl.isEmpty {
+                watcher.start(controllerUrl: config.clashControllerUrl, secret: "")
+            }
+            // Foundation.Process 为子进程分配进程组，交还控制终端以支持交互输入和 Ctrl-C。
+            let parentGroup = getpgrp()
+            let foreground = tcgetpgrp(STDIN_FILENO) == parentGroup && getpgid(launched.pid) == launched.pid
+            if foreground {
+                signal(SIGTTOU, SIG_IGN)
+                if tcsetpgrp(STDIN_FILENO, launched.pid) == 0 { launched.signal(SIGCONT) }
+            }
+            defer {
+                if foreground { _ = tcsetpgrp(STDIN_FILENO, parentGroup); signal(SIGTTOU, SIG_DFL) }
+            }
+            while launched.process.isRunning {
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            return interrupted ? 1 : launched.process.terminationStatus
         } catch {
-            return .unreadable(error.localizedDescription)
+            abort(error.localizedDescription)
+            return 1
         }
-    }
-
-    /// 无损同步 ~/.claude/settings.json 的代理锁（完整保留 hooks、permissions 等已有配置）
-    static func syncSettingsProxy(
-        for preset: ProxyPreset,
-        settingsURL: URL? = nil
-    ) throws {
-        let url = settingsURL ?? defaultSettingsURL()
-        let dir = url.deletingLastPathComponent()
-        let fm = FileManager.default
-
-        try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-
-        var root: [String: Any] = [:]
-        if fm.fileExists(atPath: url.path) {
-            let data = try Data(contentsOf: url)
-            if let existing = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                root = existing
-            }
-        }
-
-        var env = (root["env"] as? [String: Any]) ?? [:]
-        let proxyUrl = expectedHttpProxyUrl(for: preset)
-        env["https_proxy"] = proxyUrl
-        env["HTTPS_PROXY"] = proxyUrl
-        env["http_proxy"] = proxyUrl
-        env["HTTP_PROXY"] = proxyUrl
-        env["no_proxy"] = "localhost,127.0.0.1,[::1]"
-        env["NO_PROXY"] = "localhost,127.0.0.1,[::1]"
-        env["NODE_USE_ENV_PROXY"] = "1"
-        root["env"] = env
-
-        let out = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
-        var finalData = out
-        finalData.append(0x0A)
-        try finalData.write(to: url, options: [.atomic])
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-    }
-
-    /// 检测本机是否安装了 Orca 且其后台 Claude 用量轮询（claudeOAuthUsageEnabled）仍处于开启状态
-    static func detectOrcaUnsafePollingFile(searchDirectories: [URL]? = nil) -> String? {
-        let fm = FileManager.default
-        let dirs: [URL]
-        if let searchDirectories {
-            dirs = searchDirectories
-        } else {
-            let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
-            let appSupport = home.appendingPathComponent("Library/Application Support", isDirectory: true)
-            dirs = [
-                appSupport.appendingPathComponent("orca", isDirectory: true),
-                appSupport.appendingPathComponent("Orca", isDirectory: true),
-                home.appendingPathComponent(".orca", isDirectory: true)
-            ]
-        }
-
-        for dir in dirs where fm.fileExists(atPath: dir.path) {
-            guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
-                continue
-            }
-            for file in items where file.pathExtension.lowercased() == "json" {
-                guard let data = try? Data(contentsOf: file),
-                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                    continue
-                }
-                if let enabled = obj["claudeOAuthUsageEnabled"] as? Bool, enabled {
-                    return file.path
-                }
-            }
-        }
-        return nil
     }
 }

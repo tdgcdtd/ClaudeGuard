@@ -14,7 +14,7 @@ enum PreFlightCheckKind: Int, CaseIterable, Identifiable, Sendable {
     case regionPolicy = 3
     case dnsAndIpv6 = 4
     case processAndTimezone = 5
-    case anthropicTls = 6
+    case neutralTls = 6
 
     var id: Int { rawValue }
 
@@ -23,15 +23,15 @@ enum PreFlightCheckKind: Int, CaseIterable, Identifiable, Sendable {
         case .localPort:
             return "本地监听端口"
         case .exitIp:
-            return "出口 IP 精确锁死"
+            return "出口 IP 核验"
         case .regionPolicy:
             return "地区与受限区核验"
         case .dnsAndIpv6:
-            return "远程 DNS 与 IPv6 穿透"
+            return "代理双栈出口抽查"
         case .processAndTimezone:
             return "进程干净度与时区"
-        case .anthropicTls:
-            return "Anthropic TLS 握手"
+        case .neutralTls:
+            return "中立站点 HTTPS 核验"
         }
     }
 }
@@ -119,17 +119,11 @@ struct PreFlightReport: Equatable, Sendable {
 
     var canPassGate: Bool {
         guard items.count == PreFlightCheckKind.allCases.count else { return false }
-        let mandatoryKinds: Set<PreFlightCheckKind> = [.localPort, .exitIp, .regionPolicy, .anthropicTls]
-        for item in items {
-            if item.hasResidualClaudeProcess { return false }
-            if item.status == .failed { return false }
-            if mandatoryKinds.contains(item.kind) {
-                if item.status != .passed { return false }
-            } else {
-                if item.status != .passed && item.status != .warning { return false }
-            }
+        guard Set(items.map(\.kind)) == Set(PreFlightCheckKind.allCases) else { return false }
+        return items.allSatisfy {
+            !$0.hasResidualClaudeProcess &&
+            ($0.status == .passed || ($0.kind == .processAndTimezone && $0.status == .warning))
         }
-        return true
     }
 
     var firstFailureSummary: String? {

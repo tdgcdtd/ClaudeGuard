@@ -37,7 +37,25 @@ final class EventLogger: @unchecked Sendable {
         self.keepBytes = min(max(512, keepBytes), self.maxBytes)
     }
 
+    static func redact(_ value: String) -> String {
+        let line = value.components(separatedBy: .controlCharacters.union(.newlines)).joined(separator: " ")
+        let sensitive = #"(?i)://|(?:proxy|token|secret|password|apikey|api[-_]key|authorization|cookie)\s*[:=]|\bbearer\s|[^\s@]+:[^\s@]+@"#
+        if line.range(of: sensitive, options: .regularExpression) != nil { return "[敏感内容已隐藏]" }
+        return String(line.prefix(2048))
+    }
+
+    private func sanitizedHistory() throws -> Data {
+        let data = try PrivateFile.read(logFileURL)
+        let lines = String(decoding: data, as: UTF8.self).components(separatedBy: "\n")
+        let cleaned = Data(lines.map(Self.redact).joined(separator: "\n").utf8)
+        if cleaned != data { try PrivateFile.replace(logFileURL, with: cleaned) }
+        return cleaned
+    }
+
     func log(level: EventLevel, presetName: String?, reason: String, detail: String = "") {
+        let reason = Self.redact(reason)
+        let detail = Self.redact(detail)
+        let presetName = presetName.map(Self.redact)
         let timestamp = Self.formatter.string(from: Date())
         let presetPart = presetName.map { " [\($0)]" } ?? ""
         let detailPart = detail.isEmpty ? "" : " | 详情: \(detail)"
@@ -46,17 +64,11 @@ final class EventLogger: @unchecked Sendable {
         queue.sync {
             do {
                 let dir = logFileURL.deletingLastPathComponent()
-                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                let lineData = Data(line.utf8)
-                if FileManager.default.fileExists(atPath: logFileURL.path) {
-                    let handle = try FileHandle(forWritingTo: logFileURL)
-                    defer { try? handle.close() }
-                    try handle.seekToEnd()
-                    try handle.write(contentsOf: lineData)
-                } else {
-                    try lineData.write(to: logFileURL, options: [.atomic])
-                }
-                trimIfNeededLocked()
+                try PrivateFile.secureDirectory(dir)
+                var data = FileManager.default.fileExists(atPath: logFileURL.path) ? try sanitizedHistory() : Data()
+                data.append(Data(line.utf8))
+                if data.count > maxBytes { data = Self.utf8SafeTailSlice(data, keepBytes: keepBytes) }
+                try PrivateFile.replace(logFileURL, with: data)
             } catch {
                 // 日志写入失败不应阻塞安全主流程
             }
@@ -65,7 +77,7 @@ final class EventLogger: @unchecked Sendable {
 
     func readRecentLogs(maxCharacters: Int = 20_000) -> String {
         queue.sync {
-            guard let data = try? Data(contentsOf: logFileURL), !data.isEmpty else {
+            guard let data = try? sanitizedHistory(), !data.isEmpty else {
                 return "暂无安全事件记录。"
             }
             // 使用宽松 UTF-8 解码，绝不因单字节损坏返回空界面
@@ -83,7 +95,7 @@ final class EventLogger: @unchecked Sendable {
 
     func clearLogs() {
         queue.sync {
-            try? Data().write(to: logFileURL, options: [.atomic])
+            try? PrivateFile.replace(logFileURL, with: Data())
         }
     }
 
@@ -105,19 +117,6 @@ final class EventLogger: @unchecked Sendable {
         return slice
     }
 
-    private func trimIfNeededLocked() {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: logFileURL.path),
-              let fileSize = attrs[.size] as? NSNumber,
-              fileSize.intValue > maxBytes,
-              let data = try? Data(contentsOf: logFileURL),
-              data.count > keepBytes else {
-            return
-        }
-
-        let trimmed = Self.utf8SafeTailSlice(data, keepBytes: keepBytes)
-        try? trimmed.write(to: logFileURL, options: [.atomic])
-    }
-
     private var canUseUserNotifications: Bool {
         Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
     }
@@ -133,8 +132,8 @@ final class EventLogger: @unchecked Sendable {
         center.getNotificationSettings { settings in
             let deliver = {
                 let content = UNMutableNotificationContent()
-                content.title = title
-                content.body = body
+                content.title = Self.redact(title)
+                content.body = Self.redact(body)
                 if playSound {
                     content.sound = .default
                 }

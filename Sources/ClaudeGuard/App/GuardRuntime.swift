@@ -17,7 +17,6 @@ struct GuardRuntime {
         }
         return alert.runModal() == .alertFirstButtonReturn
     }
-    var syncCLI: (ProxyPreset) throws -> Void = { try ClaudeCliGuard.syncSettingsProxy(for: $0) }
     var waitForNetwork: () async -> Void = { try? await Task.sleep(nanoseconds: 3_000_000_000) }
     var check: @MainActor (AppConfig, Int?) async -> (PreFlightReport, [PresetPortHealth]) = { config, port in
         let bundles = ProcessManager.snapshotRunningBundleIds()
@@ -27,15 +26,17 @@ struct GuardRuntime {
         return await (report, ports)
     }
     var launch: @MainActor (AppConfig, Int?, String) async throws -> Int = { config, port, nonce in
-        try await SafeLauncher.launch(preset: config.activePreset, config: config,
-                                      sentinelPort: port, sessionNonce: nonce).count
+        try await SafeLauncher.launch(config: config, sentinelPort: port, sessionNonce: nonce)
     }
-    var hasDesktop: @MainActor (String) -> Bool = {
-        !ProcessManager.findClaudeProcesses(claudeAppPath: $0, bundleMap: ProcessManager.snapshotRunningBundleIds()).isEmpty
+    var hasDesktop: @MainActor (String) -> Bool = { _ in SafeLauncher.desktop?.isCurrent == true }
+    var freeze: @MainActor (String, [pid_t: String]) -> [pid_t] = { _, _ in
+        SafeLauncher.desktop?.signal(SIGSTOP) ?? []
     }
-    var cliCount: (String) -> Int = { ProcessManager.findClaudeCliProcesses(claudeAppPath: $0).count }
-    var freeze: (String, [pid_t: String]) -> [pid_t] = { ProcessManager.freezeClaudeProcesses(claudeAppPath: $0, bundleMap: $1) }
-    var resume: ([pid_t], String) -> [pid_t] = { ProcessManager.unfreezeClaudeProcesses($0, claudeAppPath: $1) }
-    var killDesktop: (String, [pid_t: String]?) -> [pid_t] = { ProcessManager.killAllClaudeImmediately(claudeAppPath: $0, bundleMap: $1) }
-    var killCLI: (String) -> [pid_t] = { ProcessManager.killAllClaudeCliImmediately(claudeAppPath: $0) }
+    var resume: @MainActor ([pid_t], String) -> [pid_t] = { pids, _ in
+        guard let process = SafeLauncher.desktop, pids.contains(process.pid) else { return [] }
+        return process.signal(SIGCONT)
+    }
+    var killDesktop: @MainActor (String, [pid_t: String]?) -> [pid_t] = { _, _ in
+        SafeLauncher.desktop?.signal(SIGTERM) ?? []
+    }
 }

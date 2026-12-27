@@ -12,14 +12,15 @@ private final class FlowFixture {
     var desktop = false
     var cli = false
     var sleepDuringLaunch = false
+    var pathChangedDuringCheck = false
     var wakeBeforeLaunchReturns = false
-    var failSync = false
     var launchPort: Int?
     var checkedPorts: [Int?] = []
     var pass = true
     var checks: [Int] = []
     var editsAllowed: [Bool] = []
-    var syncs: [Int] = []
+    let original = Data(#"{"other":"untouched","env":{"HTTP_PROXY":"http://127.0.0.1:7897"}}"#.utf8)
+    var settingsPreserved: Bool { (try? Data(contentsOf: cliFile)) == original }
     weak var coordinator: GuardCoordinator?
 
     init(changeRegion: Bool = false) throws {
@@ -31,7 +32,8 @@ private final class FlowFixture {
         config.auditDerivedChildProcesses = false
         if changeRegion { config.activeDesktopPresetId = config.presets[1].id }
         try store.save(config)
-        try ClaudeCliGuard.syncSettingsProxy(for: config.presets[0], settingsURL: cliFile)
+        try FileManager.default.createDirectory(at: cliFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try original.write(to: cliFile)
     }
 
     func clean() { try? FileManager.default.removeItem(at: directory) }
@@ -43,13 +45,9 @@ private final class FlowFixture {
             confirmations += 1
             return confirm
         }
-        runtime.syncCLI = { [self] preset in
-            if failSync { throw CocoaError(.fileWriteNoPermission) }
-            try ClaudeCliGuard.syncSettingsProxy(for: preset, settingsURL: cliFile)
-            syncs.append(preset.proxyPort)
-        }
         runtime.waitForNetwork = {}
         runtime.check = { [self] config, port in
+            if pathChangedDuringCheck { coordinator?.sentinelProxy.hold() }
             checkedPorts.append(port)
             checks.append(config.activePreset.proxyPort)
             editsAllowed.append(coordinator?.canEditConfig ?? true)
@@ -66,9 +64,9 @@ private final class FlowFixture {
             return 1
         }
         runtime.hasDesktop = { [self] _ in desktop }
-        runtime.cliCount = { [self] _ in cli ? 1 : 0 }
+
         runtime.killDesktop = { [self] _, _ in desktop = false; return [] }
-        runtime.killCLI = { [self] _ in cli = false; return [] }
+
         runtime.freeze = { [self] _, _ in desktop ? [101] : [] }
         runtime.resume = { [self] pids, _ in desktop ? pids : [] }
         let guardApp = GuardCoordinator(configStore: store,
@@ -83,7 +81,7 @@ private final class FlowFixture {
         try #require(app.applyUpdatedConfig(next))
         try #require(app.hasPendingConfig)
         #expect(app.config.activePreset != next.activePreset)
-        #expect(syncs.isEmpty)
+        #expect(settingsPreserved)
         return next.activePreset
     }
 
@@ -104,18 +102,17 @@ struct CoordinatorFlowTests {
         app.phase = .readySafe
         await app.requestSafeLaunch()?.value
         try #require(app.phase.isGuarding)
-        f.syncs.removeAll()
+
         let next = try f.stagePort(app)
         app.cleanupBeforeTermination(killRunningClaude: true)
         app.cleanupBeforeTermination(killRunningClaude: false)
         #expect(!f.desktop)
         let restarted = f.makeCoordinator()
         #expect(restarted.config.activePreset == next)
-        #expect(ClaudeCliGuard.inspectSettingsProxy(for: next, settingsURL: f.cliFile).isSynced)
-        #expect(f.syncs == [next.proxyPort])
+        #expect(f.settingsPreserved)
     }
 
-    @Test("仅 CLI 守护、保存配置、合盖关闭 CLI、唤醒按新配置体检")
+    @Test("旧版 CLI 会话、保存配置、合盖不关闭外部 CLI、唤醒按新配置体检")
     func cliSleep() async throws {
         let f = try FlowFixture()
         defer { f.clean() }
@@ -125,14 +122,14 @@ struct CoordinatorFlowTests {
             controlledPidCount: 0, cliPidCount: 1, ring2ChildCount: 0, sentinelPort: nil, lastIpVerifiedAt: nil)
         let next = try f.stagePort(app)
         app.watchdog.onWillSleepAction?()
-        try #require(!f.cli)
+        try #require(f.cli)
         await f.wake(app)
         #expect(app.phase == .readySafe)
         #expect(f.checks == [next.proxyPort])
         #expect(f.editsAllowed == [false])
         #expect(!app.hasPendingConfig)
         #expect(app.config.activePreset == next)
-        #expect(f.syncs == [next.proxyPort])
+        #expect(f.settingsPreserved)
     }
 
     @Test("切换预设后启动复核时合盖，复检失败后重试，恢复仅提交一次")
@@ -149,18 +146,18 @@ struct CoordinatorFlowTests {
         f.pass = false
         await f.wake(app)
         try #require(app.phase.isFrozen)
-        #expect(f.syncs.isEmpty)
+        #expect(f.settingsPreserved)
         #expect(f.store.load().lastLaunchedDesktopPresetId != target.id)
         f.pass = true
         app.retryUnfreezeFrozenClaude()
         await app.wakeRecoveryTask?.value
         try #require(app.phase.isGuarding)
         #expect(f.store.load().lastLaunchedDesktopPresetId == target.id)
-        #expect(ClaudeCliGuard.inspectSettingsProxy(for: target, settingsURL: f.cliFile).isSynced)
+        #expect(f.settingsPreserved)
         app.watchdog.onWillSleepAction?()
         await f.wake(app)
         #expect(app.phase.isGuarding)
-        #expect(f.syncs == [target.proxyPort])
+        #expect(f.settingsPreserved)
     }
 
     @Test("跨区确认取消后不开启进程、不改写历史或 CLI")
@@ -175,11 +172,11 @@ struct CoordinatorFlowTests {
         #expect(f.confirmations == 1)
         #expect(!app.isBusyLaunching)
         #expect(!f.desktop)
-        #expect(f.syncs.isEmpty)
+        #expect(f.settingsPreserved)
         #expect(f.store.load().lastLaunchedDesktopPresetId != app.config.activePreset.id)
     }
 
-    @Test("守护中保存后重复合盖，活动会话仍使用旧预设，退出再同步新端口")
+    @Test("守护中保存后重复合盖，活动会话仍使用旧预设，退出激活新端口")
     func sleepingActiveSession() async throws {
         let f = try FlowFixture()
         defer { f.clean() }
@@ -187,9 +184,9 @@ struct CoordinatorFlowTests {
         let old = app.config.activePreset
         app.phase = .readySafe
         await app.requestSafeLaunch()?.value
-        try #require(f.syncs == [old.proxyPort])
-        f.syncs.removeAll()
-        let next = try f.stagePort(app)
+        try #require(f.settingsPreserved)
+
+        _ = try f.stagePort(app)
         app.watchdog.onWillSleepAction?()
         app.watchdog.onWillSleepAction?()
         await f.wake(app)
@@ -197,9 +194,9 @@ struct CoordinatorFlowTests {
         #expect(app.hasPendingConfig)
         #expect(app.config.activePreset == old)
         #expect(f.checks == [old.proxyPort, old.proxyPort])
-        #expect(f.syncs.isEmpty)
+        #expect(f.settingsPreserved)
         app.cleanupBeforeTermination(killRunningClaude: true)
-        #expect(f.syncs == [next.proxyPort])
+        #expect(f.settingsPreserved)
     }
 
     @Test("手动重载、禁用自动同步和未确认跨区均不自动改写 CLI", arguments: ["reload", "disabled", "region"])
@@ -209,10 +206,9 @@ struct CoordinatorFlowTests {
         let app = f.makeCoordinator()
         app.phase = .readySafe
         await app.requestSafeLaunch()?.value
-        let old = app.config.activePreset
         var next = app.config
         next.presets[0].proxyPort = 35002
-        f.syncs.removeAll()
+
         if mode == "reload" {
             try f.store.save(next)
             try #require(app.reloadConfigFromDisk())
@@ -222,27 +218,23 @@ struct CoordinatorFlowTests {
             try #require(app.applyUpdatedConfig(next))
         }
         app.cleanupBeforeTermination(killRunningClaude: true)
-        #expect(f.syncs.isEmpty)
-        #expect(ClaudeCliGuard.inspectSettingsProxy(for: old, settingsURL: f.cliFile).isSynced)
+        #expect(f.settingsPreserved)
     }
 
-    @Test("唤醒时同步写入失败不能被紧接着的体检清除")
-    func syncFailure() async throws {
+    @Test("退出并唤醒时保留既有 CLI 设置")
+    func noSyncRequired() async throws {
         let f = try FlowFixture()
         defer { f.clean() }
         let app = f.makeCoordinator()
+        let before = try Data(contentsOf: f.cliFile)
         f.cli = true
-        app.phase = .guarding(startedAt: Date(), presetId: app.config.activePreset.id,
-            controlledPidCount: 0, cliPidCount: 1, ring2ChildCount: 0, sentinelPort: nil, lastIpVerifiedAt: nil)
-        let next = try f.stagePort(app)
-        f.failSync = true
         app.watchdog.onWillSleepAction?()
         await f.wake(app)
-        #expect(f.checks == [next.proxyPort])
-        #expect(app.statusErrorBanner?.contains("同步 CLI 代理锁失败") == true)
+        #expect(try Data(contentsOf: f.cliFile) == before)
+        #expect(f.cli && app.statusErrorBanner == nil)
     }
 
-    @Test("休眠关闭 Desktop 但保留 CLI 时不提前切换配置")
+    @Test("休眠关闭 Desktop 后切换配置且保留外部 CLI")
     func preserveLiveCLI() async throws {
         let f = try FlowFixture()
         defer { f.clean() }
@@ -254,14 +246,14 @@ struct CoordinatorFlowTests {
         f.cli = true
         app.phase = .readySafe
         await app.requestSafeLaunch()?.value
-        f.syncs.removeAll()
+
         _ = try f.stagePort(app)
         app.watchdog.onWillSleepAction?()
         await f.wake(app)
         #expect(!f.desktop && f.cli)
-        #expect(app.config.activePreset == config.activePreset)
-        #expect(app.hasPendingConfig)
-        #expect(f.syncs.isEmpty)
+        #expect(app.config.activePreset.proxyPort == 35001)
+        #expect(!app.hasPendingConfig)
+        #expect(f.settingsPreserved)
     }
 
     @Test("真实回环哨兵端口在启动途中冻结后保持一致", arguments: [true, false])
@@ -282,7 +274,63 @@ struct CoordinatorFlowTests {
         #expect(f.launchPort == port)
         #expect(f.checkedPorts == [nil, port])
         #expect(app.phase.isGuarding)
-        #expect(f.syncs == [config.activePreset.proxyPort])
+        #expect(f.settingsPreserved)
         #expect(f.store.load().lastLaunchedDesktopPresetId == config.activePreset.id)
+    }
+}
+
+extension CoordinatorFlowTests {
+    @Test("启动、修改预设、熔断均保留调用前的用户配置")
+    func userSettingsPreserved() async throws {
+        let f = try FlowFixture()
+        defer { f.clean() }
+        let app = f.makeCoordinator()
+        let original = try Data(contentsOf: f.cliFile)
+        app.phase = .readySafe
+        await app.requestSafeLaunch()?.value
+        try #require(app.phase.isGuarding)
+        #expect(f.settingsPreserved)
+
+        _ = try f.stagePort(app)
+        app.cleanupBeforeTermination(killRunningClaude: true)
+        #expect(f.settingsPreserved)
+        #expect(try Data(contentsOf:f.cliFile) == original)
+    }
+}
+
+extension CoordinatorFlowTests {
+    @Test("启动前复核时切网不能启动")
+    func startupPathChange() async throws {
+        let f = try FlowFixture()
+        defer { f.clean() }
+        let app = f.makeCoordinator()
+        app.phase = .readySafe
+        f.pathChangedDuringCheck = true
+        await app.requestSafeLaunch()?.value
+        #expect(!f.desktop)
+        #expect(!app.sentinelProxy.isAuthorized)
+        #expect(app.sentinelProxy.listeningPort == nil)
+    }
+
+    @Test("唤醒复核途中再次切网，须保留冻结并重新体检")
+    func staleWake() async throws {
+        let f = try FlowFixture()
+        defer { f.clean() }
+        let app = f.makeCoordinator()
+        defer { app.cleanupBeforeTermination(killRunningClaude: true) }
+        app.phase = .readySafe
+        await app.requestSafeLaunch()?.value
+        try #require(app.phase.isGuarding)
+        app.watchdog.onWillSleepAction?()
+        try #require(app.phase.isFrozen)
+        f.pathChangedDuringCheck = true
+        await f.wake(app)
+        #expect(app.phase.isFrozen)
+        #expect(!app.sentinelProxy.isAuthorized)
+        f.pathChangedDuringCheck = false
+        app.retryUnfreezeFrozenClaude()
+        await app.wakeRecoveryTask?.value
+        #expect(app.phase.isGuarding)
+        #expect(app.sentinelProxy.isAuthorized)
     }
 }

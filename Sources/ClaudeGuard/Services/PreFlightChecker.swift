@@ -150,7 +150,7 @@ enum PreFlightChecker {
         port: Int,
         timeoutSec: Double = 2.0
     ) async -> (alive: Bool, latencyMs: Int?, error: String?) {
-        guard (1...65535).contains(port), let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
+        guard LocalEndpoints.validProxy(host, port), let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
             return (false, nil, "无效端口号 \(port)")
         }
         let start = DispatchTime.now()
@@ -281,6 +281,8 @@ enum PreFlightChecker {
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
                 process.arguments = fullArgs
+                process.environment = ["PATH": "/usr/bin:/bin", "LC_ALL": "C"]
+                process.standardInput = FileHandle.nullDevice
 
                 let stdoutPipe = Pipe()
                 let stderrPipe = Pipe()
@@ -364,7 +366,7 @@ enum PreFlightChecker {
         failOnHttpError: Bool = true
     ) -> [String] {
         var args = [
-            "-sS",
+            "-sS", "--proto", "=https", "--max-filesize", "8192", "--write-out", "\\n%{http_code}",
             "--socks5-hostname", preset.socks5Endpoint,
             "--connect-timeout", "\(connectTimeout)",
             "--max-time", "\(maxTime)"
@@ -375,283 +377,80 @@ enum PreFlightChecker {
         return args
     }
 
-    // MARK: - 6 项全量并发体检引擎
+    /// 两个独立 HTTPS 目标都必须给出有效且相同的预期出口。拒绝重定向、缺失地区和未知结果。
+    static func assess(trace: CdnTraceInfo?, dualStackIp: String?, preset: ProxyPreset,
+                       blockedCountries: [String]) -> ExitVerifyOutcome {
+        for candidate in [trace?.ip, dualStackIp] {
+            if let ip = candidate, isValidIpAddress(ip), ip != preset.expectedExitIp {
+                return .drifted(reason: "出口与预设不符", detail: "中立站点报告了不同的出口 IP")
+            }
+        }
+        guard let loc = trace?.loc, loc.range(of: #"^[A-Z]{2}\z"#, options: .regularExpression) != nil,
+              preset.expectedCountry.range(of: #"^[A-Z]{2}\z"#, options: .regularExpression) != nil else {
+            return .transientError("缺少可信的出口地区信息")
+        }
+        let region = evaluateRegion(actualLoc: loc, expectedCountry: preset.expectedCountry, blockedCountries: blockedCountries)
+        if !region.passed { return .drifted(reason: "出口地区不符", detail: region.summary) }
+        guard let ip = trace?.ip, isValidIpAddress(ip), dualStackIp == ip else {
+            return .transientError("双站点核验不完整，已拒绝放行")
+        }
+        return .matched(ip: ip)
+    }
+
+    private static func probe(_ url: String, _ preset: ProxyPreset) async -> String? {
+        let response = await runCurl(arguments: baseSocksArgs(for: preset, maxTime: 5, connectTimeout: 3) + [url])
+        guard response.exitCode == 0, response.stdout.hasSuffix("\n200"), !Task.isCancelled else { return nil }
+        return String(response.stdout.dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func verifyUpstreamExit(preset: ProxyPreset, blockedCountries: [String]) async -> ExitVerifyOutcome {
+        guard LocalEndpoints.validProxy(preset.proxyHost, preset.proxyPort),
+              isValidIpAddress(preset.expectedExitIp), !Task.isCancelled else {
+            return .transientError("请检查本机代理地址与预期出口 IP")
+        }
+        async let cf = probe("https://www.cloudflare.com/cdn-cgi/trace", preset)
+        async let ipify = probe("https://api64.ipify.org", preset)
+        return await assess(trace: cf.map(CdnTraceInfo.parse), dualStackIp: ipify, preset: preset, blockedCountries: blockedCountries)
+    }
 
     static func runFullCheck(
-        preset: ProxyPreset,
-        config: AppConfig,
-        activeSentinelPort: Int? = nil,
+        preset: ProxyPreset, config: AppConfig, activeSentinelPort: Int? = nil,
         bundleMap: [pid_t: String]? = nil
     ) async -> PreFlightReport {
-        // 第 1 项：先快速验证本地代理端口是否存活
-        let portProbe = await probeLocalPort(host: preset.proxyHost, port: preset.proxyPort, timeoutSec: 2.0)
-        let localPortItem = PreFlightItemResult(
-            kind: .localPort,
-            status: portProbe.alive ? .passed : .failed,
-            summary: portProbe.alive
-                ? "\(preset.socks5Endpoint) 监听正常"
-                : "\(preset.socks5Endpoint) 未连通",
-            detail: portProbe.alive
-                ? "TCP 握手 \(portProbe.latencyMs ?? 1) ms"
-                : (portProbe.error ?? "本地代理端口未响应，请检查 Clash Verge"),
-            latencyMs: portProbe.latencyMs,
-            hasResidualClaudeProcess: false,
-            checkedAt: Date()
-        )
-
-        // 第 5 项：进程干净度与时区核对不依赖网络，始终执行
-        let item5 = checkProcessAndTimezone(
-            preset: preset,
-            config: config,
-            activeSentinelPort: activeSentinelPort,
-            bundleMap: bundleMap
-        )
-
-        guard portProbe.alive else {
-            let reason = "本地代理端口 \(preset.socks5Endpoint) 未连通，跳过上游网络检测"
-            let failItem: (PreFlightCheckKind) -> PreFlightItemResult = { kind in
-                PreFlightItemResult(
-                    kind: kind,
-                    status: .failed,
-                    summary: "前置代理未就绪",
-                    detail: reason,
-                    latencyMs: nil,
-                    hasResidualClaudeProcess: false,
-                    checkedAt: Date()
-                )
-            }
-            return PreFlightReport(
-                presetId: preset.id,
-                items: [
-                    localPortItem,
-                    failItem(.exitIp),
-                    failItem(.regionPolicy),
-                    failItem(.dnsAndIpv6),
-                    item5,
-                    failItem(.anthropicTls)
-                ],
-                completedAt: Date()
-            )
+        let port = await probeLocalPort(host: preset.proxyHost, port: preset.proxyPort)
+        let outcome: ExitVerifyOutcome = port.alive
+            ? await verifyUpstreamExit(preset: preset, blockedCountries: config.blockedCountries)
+            : .transientError("本地代理不可用")
+        let ok: Bool
+        let message: String
+        switch outcome {
+        case .matched:
+            ok = true
+            message = "已通过"
+        case .drifted(let reason, _):
+            ok = false
+            message = reason
+        case .transientError(let error):
+            ok = false
+            message = error
         }
-
-        // 第 1 项通过后并发执行上游 trace、TLS 连通性、IPv6 泄露检查
-        async let traceTask = fetchTraceAndBackupIp(preset: preset)
-        async let claudeTlsTask = probeTlsEndpoint(url: "https://claude.ai", preset: preset)
-        async let apiTlsTask = probeTlsEndpoint(url: "https://api.anthropic.com", preset: preset)
-        async let ipv6Task = probeIpv6Leak(preset: preset)
-
-        let (traceInfo, backupIp, traceLatencyMs, traceError) = await traceTask
-        let claudeTls = await claudeTlsTask
-        let apiTls = await apiTlsTask
-        let ipv6Result = await ipv6Task
-
-        // 第 2 项：出口 IP 精确锁死
-        let effectiveIp = traceInfo?.ip ?? backupIp
-        let ipEval = evaluateExitIp(actualIp: effectiveIp, expectedIp: preset.expectedExitIp)
-        let ipDetail: String
-        if ipEval.passed {
-            ipDetail = ipEval.detail
-        } else if effectiveIp != nil {
-            ipDetail = ipEval.detail
-        } else {
-            ipDetail = traceError ?? ipEval.detail
+        func item(_ kind: PreFlightCheckKind, _ good: String, _ detail: String = "") -> PreFlightItemResult {
+            let local = kind == .localPort
+            let passed = local ? port.alive : ok
+            return PreFlightItemResult(kind: kind, status: passed ? .passed : .failed,
+                summary: passed ? good : message, detail: detail, latencyMs: local ? port.latencyMs : nil,
+                hasResidualClaudeProcess: false, checkedAt: Date())
         }
-        let item2 = PreFlightItemResult(
-            kind: .exitIp,
-            status: ipEval.passed ? .passed : .failed,
-            summary: ipEval.summary,
-            detail: ipDetail,
-            latencyMs: traceLatencyMs,
-            hasResidualClaudeProcess: false,
-            checkedAt: Date()
-        )
-
-        // 第 3 项：地区与受限区核验
-        let regionEval = evaluateRegion(
-            actualLoc: traceInfo?.loc,
-            expectedCountry: preset.expectedCountry,
-            blockedCountries: config.blockedCountries
-        )
-        let item3 = PreFlightItemResult(
-            kind: .regionPolicy,
-            status: regionEval.passed ? .passed : .failed,
-            summary: regionEval.summary,
-            detail: traceInfo?.colo.map { "\(regionEval.detail) · 边缘节点 \($0)" } ?? regionEval.detail,
-            latencyMs: nil,
-            hasResidualClaudeProcess: false,
-            checkedAt: Date()
-        )
-
-        // 第 4 项：远程 DNS（区分真实 DNS 解析失败 vs TLS 失败）与 IPv6 穿透检查
-        let dnsFailed = claudeTls.isDnsError || apiTls.isDnsError || (!claudeTls.ok && !apiTls.ok)
-        let item4: PreFlightItemResult
-        if dnsFailed {
-            item4 = PreFlightItemResult(
-                kind: .dnsAndIpv6,
-                status: .failed,
-                summary: "远程 DNS/代理通道解析失败",
-                detail: "经 socks5h 解析 claude.ai / api.anthropic.com 失败（claude: \(claudeTls.detail) | api: \(apiTls.detail)）",
-                latencyMs: nil,
-                hasResidualClaudeProcess: false,
-                checkedAt: Date()
-            )
-        } else if let leakedIpv6 = ipv6Result.leakedIpv6 {
-            let status: CheckStatus = config.blockOnIpv6Leak ? .failed : .warning
-            item4 = PreFlightItemResult(
-                kind: .dnsAndIpv6,
-                status: status,
-                summary: "检测到非预期 IPv6 出口",
-                detail: "检测到代理放通 IPv6 出口: \(leakedIpv6)（\(config.blockOnIpv6Leak ? "已阻断启动" : "非阻断提醒")）",
-                latencyMs: ipv6Result.latencyMs,
-                hasResidualClaudeProcess: false,
-                checkedAt: Date()
-            )
-        } else {
-            item4 = PreFlightItemResult(
-                kind: .dnsAndIpv6,
-                status: .passed,
-                summary: "远程 DNS 正常 · 无 IPv6 泄露",
-                detail: "socks5h 远程解析正常，纯 AAAA 接口 api6.ipify.org 未返回非预期 IPv6",
-                latencyMs: ipv6Result.latencyMs,
-                hasResidualClaudeProcess: false,
-                checkedAt: Date()
-            )
-        }
-
-        // 第 6 项：Anthropic 端点 TLS 握手连通性
-        let item6: PreFlightItemResult
-        if claudeTls.ok && apiTls.ok {
-            let maxMs = max(claudeTls.tlsMs, apiTls.tlsMs)
-            item6 = PreFlightItemResult(
-                kind: .anthropicTls,
-                status: .passed,
-                summary: "TLS 握手正常 (\(maxMs) ms)",
-                detail: "claude.ai HTTP \(claudeTls.httpCode) (\(claudeTls.tlsMs) ms) · api.anthropic.com HTTP \(apiTls.httpCode) (\(apiTls.tlsMs) ms)",
-                latencyMs: maxMs,
-                hasResidualClaudeProcess: false,
-                checkedAt: Date()
-            )
-        } else {
-            let errSummary = !claudeTls.ok ? "claude.ai 握手失败" : "api.anthropic.com 握手失败"
-            let errDetail = "claude.ai: \(claudeTls.detail) | api.anthropic.com: \(apiTls.detail)"
-            item6 = PreFlightItemResult(
-                kind: .anthropicTls,
-                status: .failed,
-                summary: errSummary,
-                detail: errDetail,
-                latencyMs: nil,
-                hasResidualClaudeProcess: false,
-                checkedAt: Date()
-            )
-        }
-
-        return PreFlightReport(
-            presetId: preset.id,
-            items: [localPortItem, item2, item3, item4, item5, item6],
-            completedAt: Date()
-        )
-    }
-
-    // MARK: - 各项内部探测实现
-
-    private static func fetchTraceAndBackupIp(preset: ProxyPreset) async -> (trace: CdnTraceInfo?, backupIp: String?, latencyMs: Int?, error: String?) {
-        let primaryArgs = baseSocksArgs(for: preset, failOnHttpError: true) + ["https://claude.ai/cdn-cgi/trace"]
-        let primary = await runCurl(arguments: primaryArgs)
-        if primary.exitCode == 0 {
-            let parsed = CdnTraceInfo.parse(primary.stdout)
-            if let ip = parsed.ip, isValidIpAddress(ip), parsed.loc != nil {
-                return (parsed, ip, primary.elapsedMs, nil)
-            }
-        }
-
-        // 备用 1：Cloudflare 官方 trace（同时可拿 ip= 与 loc=，修复单靠 ipify 导致第 3 项必挂问题）
-        let cfBackupArgs = baseSocksArgs(for: preset, maxTime: 8, connectTimeout: 5, failOnHttpError: true) + ["https://www.cloudflare.com/cdn-cgi/trace"]
-        let cfBackup = await runCurl(arguments: cfBackupArgs)
-        if cfBackup.exitCode == 0 {
-            let parsed = CdnTraceInfo.parse(cfBackup.stdout)
-            if let ip = parsed.ip, isValidIpAddress(ip), parsed.loc != nil {
-                return (parsed, ip, cfBackup.elapsedMs, nil)
-            }
-        }
-
-        // 备用 2：api.ipify.org（严格 -f + 合法 IP 校验）
-        let ipifyArgs = baseSocksArgs(for: preset, maxTime: 6, connectTimeout: 4, failOnHttpError: true) + ["https://api.ipify.org"]
-        let ipify = await runCurl(arguments: ipifyArgs)
-        let candidate = ipify.exitCode == 0 ? ipify.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : ""
-        let validBackupIp = isValidIpAddress(candidate) ? candidate : nil
-
-        let parsedPrimary = primary.exitCode == 0 ? CdnTraceInfo.parse(primary.stdout) : nil
-        let err = primary.exitCode != 0
-            ? "curl(\(primary.exitCode)): \(primary.stderr.trimmingCharacters(in: .whitespacesAndNewlines))"
-            : nil
-        return (parsedPrimary, validBackupIp, primary.elapsedMs, err)
-    }
-
-    private struct TlsProbeResult: Sendable {
-        var ok: Bool
-        var isDnsError: Bool
-        var httpCode: Int
-        var tlsMs: Int
-        var detail: String
-    }
-
-    private static func probeTlsEndpoint(url: String, preset: ProxyPreset) async -> TlsProbeResult {
-        // 不传 -f，因为 api.anthropic.com 根路径可能返回 HTTP 404/403，均代表 TLS 与 HTTP/2 握手成功
-        let args = baseSocksArgs(for: preset, failOnHttpError: false) + [
-            "-I",
-            "-o", "/dev/null",
-            "-w", "%{http_code}|%{time_appconnect}|%{ssl_verify_result}",
-            url
-        ]
-        let resp = await runCurl(arguments: args)
-        guard resp.exitCode == 0 else {
-            let isDns = (resp.exitCode == 6 || resp.exitCode == 97)
-            return TlsProbeResult(
-                ok: false,
-                isDnsError: isDns,
-                httpCode: 0,
-                tlsMs: resp.elapsedMs,
-                detail: "curl(\(resp.exitCode)) \(resp.stderr.trimmingCharacters(in: .whitespacesAndNewlines))"
-            )
-        }
-        let parts = resp.stdout.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "|")
-        let code = parts.count > 0 ? (Int(parts[0]) ?? 0) : 0
-        let appConnectSec = parts.count > 1 ? (Double(parts[1]) ?? 0.0) : 0.0
-        let sslVerify = parts.count > 2 ? (Int(parts[2]) ?? -1) : -1
-        let tlsMs = appConnectSec > 0 ? max(1, Int(appConnectSec * 1000.0)) : resp.elapsedMs
-
-        let validHttp = (100..<500).contains(code)
-        let sslOk = (sslVerify == 0)
-        if validHttp && sslOk {
-            return TlsProbeResult(ok: true, isDnsError: false, httpCode: code, tlsMs: tlsMs, detail: "HTTP \(code)")
-        }
-        return TlsProbeResult(
-            ok: false,
-            isDnsError: false,
-            httpCode: code,
-            tlsMs: tlsMs,
-            detail: "HTTP \(code), ssl_verify=\(sslVerify)"
-        )
-    }
-
-    /// 去除误作用于 IPv4 本地代理的 -6 标志，直接通过 socks5h 访问纯 AAAA 端点并用 IPv6Address 严格解析
-    private static func probeIpv6Leak(preset: ProxyPreset) async -> (leakedIpv6: String?, latencyMs: Int?) {
-        let args = [
-            "-f", "-sS",
-            "--socks5-hostname", preset.socks5Endpoint,
-            "--connect-timeout", "3",
-            "--max-time", "4",
-            "https://api6.ipify.org"
-        ]
-        let resp = await runCurl(arguments: args)
-        guard resp.exitCode == 0 else {
-            return (nil, resp.elapsedMs)
-        }
-        let body = resp.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        if isValidIpv6Address(body) && body != preset.expectedExitIp {
-            return (body, resp.elapsedMs)
-        }
-        return (nil, resp.elapsedMs)
+        let process = checkProcessAndTimezone(preset: preset, config: config,
+                                              activeSentinelPort: activeSentinelPort, bundleMap: bundleMap)
+        return PreFlightReport(presetId: preset.id, items: [
+            item(.localPort, "本机代理端口已响应"),
+            item(.exitIp, "两个站点均符合预期"),
+            item(.regionPolicy, "符合地区策略"),
+            item(.dnsAndIpv6, "双栈站点出口符合预期", "域名交给上游解析。未检测整机 DNS 或独立 IPv6 路径。"),
+            process,
+            item(.neutralTls, "Cloudflare 与 ipify", "不探测 Claude 服务，无法确认其实际分流路径。")
+        ], completedAt: Date())
     }
 
     static func checkProcessAndTimezone(
@@ -680,7 +479,11 @@ enum PreFlightChecker {
         let hasResidual: Bool
         let hasAliveControlled: Bool
         let processMsg: String
-        if !unproxiedMain.isEmpty {
+        if !processes.isEmpty && activeSentinelPort == nil {
+            hasResidual = true
+            hasAliveControlled = false
+            processMsg = "已有外部 Claude 会话，未纳入保护"
+        } else if !unproxiedMain.isEmpty {
             hasResidual = true
             hasAliveControlled = false
             processMsg = "发现 \(unproxiedMain.count) 个未携带目标代理参数的 Claude 进程"
@@ -708,7 +511,7 @@ enum PreFlightChecker {
                 kind: .processAndTimezone,
                 status: .failed,
                 summary: processMsg,
-                detail: "存在未受目标代理托管的进程，请点击右侧「一键清理」后再启动 | 当前时区 \(currentTz)",
+                detail: "存在未受目标代理托管的进程，请保存工作并手动退出后再启动 | 当前时区 \(currentTz)",
                 latencyMs: nil,
                 hasResidualClaudeProcess: true,
                 hasAliveControlledClaude: false,
@@ -717,155 +520,10 @@ enum PreFlightChecker {
             )
         }
 
-        // 检查 Claude Code CLI 代理锁与 Orca 后台轮询状态
-        var cliNeedsSync = false
-        var cliWarningPart: String?
-        var cliDetailParts: [String] = []
-        if config.guardClaudeCli {
-            let cliStatus = ClaudeCliGuard.inspectSettingsProxy(for: preset)
-            switch cliStatus {
-            case .synced(let url):
-                cliDetailParts.append("CLI 代理已锁 (\(url))")
-            case .mismatched(let actual, let expected):
-                cliNeedsSync = true
-                cliWarningPart = "CLI 代理未同步"
-                cliDetailParts.append("~/.claude/settings.json 代理为 \(actual ?? "未配置")，期望 \(expected)")
-            case .missingFile(let expected):
-                if config.syncClaudeCliProxy {
-                    cliNeedsSync = true
-                    cliWarningPart = "CLI 代理未初始化"
-                    cliDetailParts.append("尚未生成 ~/.claude/settings.json（建议同步锁死 \(expected)）")
-                }
-            case .unreadable(let err):
-                cliNeedsSync = true
-                cliWarningPart = "CLI 配置解析异常"
-                cliDetailParts.append("~/.claude/settings.json 读取失败：\(err)")
-            }
-
-            if let orcaFile = ClaudeCliGuard.detectOrcaUnsafePollingFile() {
-                let note = "Orca 后台 Claude 额度轮询未关闭（请到 Orca 设置关闭防偷连）"
-                cliWarningPart = cliWarningPart.map { "\($0) · Orca 轮询未关" } ?? "Orca 后台轮询未关闭"
-                cliDetailParts.append("\(note) @ \(orcaFile)")
-            }
-        }
-
-        if !tzMatches && preset.strictTimezoneCheck {
-            return PreFlightItemResult(
-                kind: .processAndTimezone,
-                status: .failed,
-                summary: "时区不同: \(currentTz)（期望 \(expectedTz)）",
-                detail: "已开启严格时区校验，请将系统时区调整为 \(expectedTz)",
-                latencyMs: nil,
-                hasResidualClaudeProcess: false,
-                hasAliveControlledClaude: hasAliveControlled,
-                needsCliProxySync: cliNeedsSync,
-                checkedAt: Date()
-            )
-        }
-
-        if !tzMatches || cliWarningPart != nil {
-            var warnSummaries: [String] = []
-            if !tzMatches {
-                warnSummaries.append("时区不同: \(currentTz)（期望 \(expectedTz)）")
-            }
-            if let cliWarn = cliWarningPart {
-                warnSummaries.append(cliWarn)
-            }
-            let tzDetail = tzMatches ? "时区一致 (\(currentTz))" : "系统时区与目标 \(expectedTz) 不一致（非阻断提醒）"
-            let combinedDetail = ([tzDetail] + cliDetailParts).joined(separator: " | ")
-            return PreFlightItemResult(
-                kind: .processAndTimezone,
-                status: .warning,
-                summary: warnSummaries.joined(separator: " · "),
-                detail: combinedDetail,
-                latencyMs: nil,
-                hasResidualClaudeProcess: false,
-                hasAliveControlledClaude: hasAliveControlled,
-                needsCliProxySync: cliNeedsSync,
-                checkedAt: Date()
-            )
-        }
-
-        let cliSuffix = config.guardClaudeCli ? " · CLI 代理已锁" : ""
-        return PreFlightItemResult(
-            kind: .processAndTimezone,
-            status: .passed,
-            summary: "\(processMsg) · 时区 \(currentTz)\(cliSuffix)",
-            detail: cliDetailParts.isEmpty ? "无未代理残留进程，时区一致" : "无未代理残留进程，时区一致 | \(cliDetailParts.joined(separator: " | "))",
-            latencyMs: nil,
-            hasResidualClaudeProcess: false,
-            hasAliveControlledClaude: hasAliveControlled,
-            needsCliProxySync: false,
-            checkedAt: Date()
-        )
-    }
-
-    // MARK: - 运行期上游出口 IP 复验（严格 -f + IP 格式校验，区分真实漂移与 HTTP/网络抖动）
-
-    static func verifyUpstreamExit(preset: ProxyPreset, blockedCountries: [String]) async -> ExitVerifyOutcome {
-        let traceArgs = baseSocksArgs(for: preset, maxTime: 7, connectTimeout: 4, failOnHttpError: true) + ["https://claude.ai/cdn-cgi/trace"]
-        let resp = await runCurl(arguments: traceArgs)
-
-        if resp.exitCode == 0 {
-            let trace = CdnTraceInfo.parse(resp.stdout)
-            if let ip = trace.ip, isValidIpAddress(ip) {
-                let ipCheck = evaluateExitIp(actualIp: ip, expectedIp: preset.expectedExitIp)
-                if !ipCheck.passed {
-                    return .drifted(reason: "检测到出口 IP 漂移", detail: ipCheck.detail)
-                }
-                if let loc = trace.loc {
-                    let regionCheck = evaluateRegion(
-                        actualLoc: loc,
-                        expectedCountry: preset.expectedCountry,
-                        blockedCountries: blockedCountries
-                    )
-                    if !regionCheck.passed {
-                        return .drifted(reason: "检测到出口地区异常", detail: regionCheck.detail)
-                    }
-                }
-                return .matched(ip: ip)
-            }
-        }
-
-        // 备用 1：cloudflare trace（同样含 ip + loc）
-        let cfArgs = baseSocksArgs(for: preset, maxTime: 6, connectTimeout: 4, failOnHttpError: true) + ["https://www.cloudflare.com/cdn-cgi/trace"]
-        let cfResp = await runCurl(arguments: cfArgs)
-        if cfResp.exitCode == 0 {
-            let trace = CdnTraceInfo.parse(cfResp.stdout)
-            if let ip = trace.ip, isValidIpAddress(ip) {
-                let ipCheck = evaluateExitIp(actualIp: ip, expectedIp: preset.expectedExitIp)
-                if !ipCheck.passed {
-                    return .drifted(reason: "检测到出口 IP 漂移", detail: ipCheck.detail)
-                }
-                if let loc = trace.loc {
-                    let regionCheck = evaluateRegion(
-                        actualLoc: loc,
-                        expectedCountry: preset.expectedCountry,
-                        blockedCountries: blockedCountries
-                    )
-                    if !regionCheck.passed {
-                        return .drifted(reason: "检测到出口地区异常", detail: regionCheck.detail)
-                    }
-                }
-                return .matched(ip: ip)
-            }
-        }
-
-        // 备用 2：api.ipify.org（严格校验合法 IP，HTML 报错页绝不误判为漂移）
-        let ipifyArgs = baseSocksArgs(for: preset, maxTime: 5, connectTimeout: 3, failOnHttpError: true) + ["https://api.ipify.org"]
-        let ipifyResp = await runCurl(arguments: ipifyArgs)
-        if ipifyResp.exitCode == 0 {
-            let ip = ipifyResp.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            if isValidIpAddress(ip) {
-                let ipCheck = evaluateExitIp(actualIp: ip, expectedIp: preset.expectedExitIp)
-                if !ipCheck.passed {
-                    return .drifted(reason: "检测到出口 IP 漂移", detail: ipCheck.detail)
-                }
-                return .matched(ip: ip)
-            }
-        }
-
-        let errMsg = resp.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        return .transientError(errMsg.isEmpty ? "出口 IP 探测超时或 HTTP 非 200" : errMsg)
+        return PreFlightItemResult(kind: .processAndTimezone,
+            status: tzMatches ? .passed : (preset.strictTimezoneCheck ? .failed : .warning),
+            summary: tzMatches ? processMsg : "时区与预设不符",
+            detail: "\(processMsg) · 当前时区 \(currentTz)", latencyMs: nil,
+            hasResidualClaudeProcess: false, hasAliveControlledClaude: hasAliveControlled, checkedAt: Date())
     }
 }
