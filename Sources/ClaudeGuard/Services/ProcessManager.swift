@@ -58,7 +58,6 @@ struct SafeQuitReport: Equatable, Sendable {
 enum ProcessManager {
     static let claudeBundleId = "com.anthropic.claudefordesktop"
     static let claudeGuardBundleId = "com.claudeguard.app"
-    static let donutBundleId = "com.donutbrowser"
     static let sessionEnvKey = "CLAUDEGUARD_SESSION"
 
     // MARK: - 纯逻辑（供单元测试直接验证防误杀边界）
@@ -272,13 +271,13 @@ enum ProcessManager {
             guard let url = URL(string: raw),
                   let host = url.host?.lowercased(),
                   let port = url.port else {
-                return "\(key)=\(raw)（格式异常）"
+                return "\(key) 已隐藏（格式异常）"
             }
             let normalizedExpectedHost = expectedHost.lowercased()
             let hostMatches = (host == normalizedExpectedHost)
                 || (normalizedExpectedHost == "127.0.0.1" && (host == "localhost" || host == "::1"))
             if !hostMatches || port != expectedPort {
-                return "\(key)=\(raw)（期望 \(expectedHost):\(expectedPort)）"
+                return "\(key) 已隐藏（期望 \(expectedHost):\(expectedPort)）"
             }
         }
         return nil
@@ -517,7 +516,7 @@ enum ProcessManager {
 
             // 仅主进程默认读取命令行参数，避免每 3 秒对所有 Helper 无谓调用 ps
             let args: [String]
-            if isMain || includeHelperArguments {
+            if (isMain || includeHelperArguments), meta?.ppid == getpid(), meta?.uid == getuid() {
                 args = arguments(for: pid, allowPsFallback: !Thread.isMainThread)
             } else {
                 args = []
@@ -540,455 +539,44 @@ enum ProcessManager {
         return results
     }
 
-    /// 极轻量枚举运行中的 Claude Code CLI 进程（复写单块栈缓冲区 + 零堆分配路径剪枝，空闲巡检 CPU < 0.1%）
-    static func findClaudeCliProcesses(
-        claudeAppPath: String = "/Applications/Claude.app"
-    ) -> [ClaudeCliProcessInfo] {
-        let selfPid = ProcessInfo.processInfo.processIdentifier
-        let myUid = getuid()
-        var results: [ClaudeCliProcessInfo] = []
-        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-        let bufSize = UInt32(pathBuf.count)
-
-        for pid in allProcessIds() where pid > 1 && pid != selfPid {
-            let length = pathBuf.withUnsafeMutableBufferPointer { ptr -> Int32 in
-                proc_pidpath(pid, ptr.baseAddress, bufSize)
+    /// 只从本次启动的父进程向下枚举，不读取其他应用、终端或 Node 进程的环境变量。
+    static func descendants(of root: pid_t) -> [pid_t]? {
+        guard root > 1 else { return nil }
+        var visited: Set<pid_t> = [root]
+        var queue = [root]
+        var index = 0
+        while index < queue.count {
+            let parent = queue[index]
+            index += 1
+            let size = proc_listchildpids(parent, nil, 0)
+            guard size >= 0 else {
+                if errno == ESRCH && parent != root { continue }
+                return nil
             }
-            guard length > 0 else { continue }
-
-            // 零分配 C 层快速过滤：仅放行尾部为 /claude、/node、/bun 或包含官方 CLI 安装路径的进程
-            let candidateMatch: (isCandidate: Bool, isNode: Bool) = pathBuf.withUnsafeBufferPointer { ptr in
-                guard let base = ptr.baseAddress else { return (false, false) }
-                let len = Int(length)
-                let lastSlash = strrchr(base, Int32(UInt8(ascii: "/")))
-                if let slash = lastSlash {
-                    let namePtr = slash.advanced(by: 1)
-                    if strcmp(namePtr, "claude") == 0 {
-                        return (true, false)
-                    }
-                    if strcmp(namePtr, "node") == 0 || strcmp(namePtr, "bun") == 0 {
-                        return (true, true)
-                    }
-                }
-                if len > 20 && (strstr(base, "/.local/share/claude/versions/") != nil
-                    || strstr(base, "/Caskroom/claude-code/") != nil) {
-                    return (true, false)
-                }
-                return (false, false)
+            let stride = MemoryLayout<pid_t>.stride
+            let capacity = max(32, Int(size) + 16)
+            var children = [pid_t](repeating: 0, count: capacity)
+            let count = children.withUnsafeMutableBufferPointer {
+                proc_listchildpids(parent, $0.baseAddress, Int32(capacity * stride))
             }
-            guard candidateMatch.isCandidate else { continue }
-
-            guard let meta = bsdMeta(for: pid), meta.uid == myUid else { continue }
-
-            let path = String(cString: pathBuf)
-            let parsed = procArgsAndEnv(for: pid)
-            let args = parsed?.arguments ?? []
-            let env = parsed?.environment ?? [:]
-
-            guard isTargetClaudeCliProcess(
-                pid: pid,
-                executablePath: path,
-                arguments: args,
-                claudeAppPath: claudeAppPath,
-                selfPid: selfPid
-            ) else {
-                continue
+            guard count >= 0, count < capacity else {
+                if count < 0 && errno == ESRCH && parent != root { continue }
+                return nil
             }
-
-            results.append(
-                ClaudeCliProcessInfo(
-                    pid: pid,
-                    executablePath: path,
-                    arguments: args,
-                    environment: env,
-                    isNodeHosted: candidateMatch.isNode,
-                    startTimeSec: meta.startTimeSec
-                )
-            )
-        }
-
-        return results.sorted { $0.pid < $1.pid }
-    }
-
-    /// 枚举 Ring 2 派生子进程（由 Claude Desktop 或 Claude Code CLI 派生的 MCP Server / Cowork / 工具进程）：
-    /// 结合 (1) PPID 进程树 + 启动时间戳校验 与 (2) KERN_PROCARGS2 CLAUDEGUARD_SESSION 环境变量印记（防 double-fork 孤儿逃逸）
-    static func findDerivedChildProcesses(
-        ring1Processes: [ClaudeProcessInfo],
-        cliProcesses: [ClaudeCliProcessInfo] = [],
-        sessionNonce: String?
-    ) -> [DerivedChildProcessInfo] {
-        guard !ring1Processes.isEmpty || !cliProcesses.isEmpty else { return [] }
-        let selfPid = ProcessInfo.processInfo.processIdentifier
-        let currentUid = getuid()
-        let rootPids = Set(ring1Processes.map(\.pid)).union(cliProcesses.map(\.pid))
-        let allStarts = (ring1Processes.map(\.startTimeSec) + cliProcesses.map(\.startTimeSec)).filter { $0 > 0 }
-        let minStartSec = allStarts.min() ?? 0
-
-        let allPids = allProcessIds()
-        var metaByPid: [pid_t: BsdProcessMeta] = [:]
-        metaByPid.reserveCapacity(allPids.count)
-        var childrenByParent: [pid_t: [pid_t]] = [:]
-
-        for pid in allPids {
-            guard pid > 1, pid != selfPid else { continue }
-            guard let meta = bsdMeta(for: pid), meta.uid == currentUid else { continue }
-            metaByPid[pid] = meta
-            childrenByParent[meta.ppid, default: []].append(pid)
-        }
-
-        // 1. BFS 追溯所有直系与递归子孙进程（校验 child.startTimeSec >= parent.startTimeSec 防 PID 复用）
-        var descendantPids: Set<pid_t> = []
-        var queue: [(pid: pid_t, startSec: Int64)] = ring1Processes.map { ($0.pid, $0.startTimeSec) }
-            + cliProcesses.map { ($0.pid, $0.startTimeSec) }
-        var head = 0
-        while head < queue.count {
-            let current = queue[head]
-            head += 1
-            for childPid in childrenByParent[current.pid] ?? [] {
-                guard !rootPids.contains(childPid), !descendantPids.contains(childPid) else { continue }
-                guard let childMeta = metaByPid[childPid] else { continue }
-                if current.startSec == 0 || childMeta.startTimeSec == 0 || childMeta.startTimeSec >= current.startSec - 1 {
-                    descendantPids.insert(childPid)
-                    queue.append((childPid, childMeta.startTimeSec))
-                }
-            }
-        }
-
-        // 2. 扫描同 UID 且启动时间 >= Claude 启动时间的候选进程，检测 KERN_PROCARGS2 里的 CLAUDEGUARD_SESSION 印记
-        var stampedPids: Set<pid_t> = []
-        if let nonce = sessionNonce, !nonce.isEmpty {
-            for (pid, meta) in metaByPid {
-                guard !rootPids.contains(pid) else { continue }
-                if minStartSec > 0 && meta.startTimeSec > 0 && meta.startTimeSec < minStartSec - 2 {
+            for pid in children.prefix(Int(count)) where pid > 1 && !visited.contains(pid) {
+                guard let meta = bsdMeta(for: pid) else {
+                    if isPidAlive(pid) { return nil }
                     continue
                 }
-                if let env = procArgsAndEnv(for: pid)?.environment, env[sessionEnvKey] == nonce {
-                    stampedPids.insert(pid)
-                }
+                guard meta.ppid == parent, meta.uid == getuid() else { continue }
+                visited.insert(pid)
+                queue.append(pid)
             }
         }
-
-        let merged = descendantPids.union(stampedPids)
-        var results: [DerivedChildProcessInfo] = []
-        results.reserveCapacity(merged.count)
-        for pid in merged.sorted() {
-            let path = executablePath(for: pid) ?? ""
-            if path.hasSuffix("/ClaudeGuard") || path.contains("/ClaudeGuard.app/") {
-                continue
-            }
-            let meta = metaByPid[pid]
-            results.append(
-                DerivedChildProcessInfo(
-                    pid: pid,
-                    ppid: meta?.ppid ?? 0,
-                    startTimeSec: meta?.startTimeSec ?? 0,
-                    executablePath: path,
-                    matchedBySessionStamp: stampedPids.contains(pid)
-                )
-            )
-        }
-        return results
+        return Array(queue.dropFirst())
     }
 
     static func isPidAlive(_ pid: pid_t) -> Bool {
-        guard pid > 1 else { return false }
-        if Darwin.kill(pid, 0) == 0 {
-            return true
-        }
-        return errno == EPERM
-    }
-
-    /// 优雅请求退出 Claude Desktop（主进程走 NSRunningApplication.terminate 触发正常保存落盘，兜底 SIGTERM）
-    @MainActor
-    static func requestGracefulTerminationForClaude(
-        claudeAppPath: String = "/Applications/Claude.app"
-    ) -> [pid_t] {
-        let selfPid = ProcessInfo.processInfo.processIdentifier
-        let bundleMap = snapshotRunningBundleIds()
-        let initial = findClaudeProcesses(claudeAppPath: claudeAppPath, bundleMap: bundleMap)
-        var signaledMainPids: Set<pid_t> = []
-
-        for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier == claudeBundleId {
-            let pid = app.processIdentifier
-            if pid > 1 && pid != selfPid {
-                _ = app.terminate()
-                signaledMainPids.insert(pid)
-            }
-        }
-
-        // 若主进程未能通过 NSRunningApplication 匹配到（例如自定义路径安装），补发 SIGTERM
-        for proc in initial where proc.isMainProcess && !signaledMainPids.contains(proc.pid) {
-            _ = Darwin.kill(proc.pid, SIGTERM)
-            signaledMainPids.insert(proc.pid)
-        }
-
-        // 若已无主进程存活但存在孤儿 Helper，直接向这些 Helper 发送 SIGTERM
-        if signaledMainPids.isEmpty {
-            for proc in initial {
-                _ = Darwin.kill(proc.pid, SIGTERM)
-            }
-        }
-
-        return initial.map(\.pid).sorted()
-    }
-
-    /// 清理带有本次 CLAUDEGUARD_SESSION 环境变量印记的 Ring 2 衍生子进程（严格防误杀无关进程）
-    static func cleanupDerivedSessionChildren(
-        sessionNonce: String?,
-        graceMs: Int = 500
-    ) -> [pid_t] {
-        guard let nonce = sessionNonce?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !nonce.isEmpty else {
-            return []
-        }
-
-        let selfPid = ProcessInfo.processInfo.processIdentifier
-        let myUid = getuid()
-        var stampedChildren: [(pid: pid_t, startTimeSec: Int64)] = []
-
-        for pid in allProcessIds() where pid > 1 && pid != selfPid {
-            guard let meta = bsdMeta(for: pid), meta.uid == myUid else { continue }
-            guard let parsed = procArgsAndEnv(for: pid),
-                  parsed.environment[sessionEnvKey] == nonce else {
-                continue
-            }
-            let path = executablePath(for: pid) ?? ""
-            if path.hasSuffix("/ClaudeGuard") || path.contains("/ClaudeGuard.app/") {
-                continue
-            }
-            stampedChildren.append((pid: pid, startTimeSec: meta.startTimeSec))
-        }
-
-        guard !stampedChildren.isEmpty else { return [] }
-
-        var affected: Set<pid_t> = []
-        for child in stampedChildren {
-            if Darwin.kill(child.pid, SIGTERM) == 0 {
-                affected.insert(child.pid)
-            }
-        }
-
-        if graceMs > 0 {
-            let deadline = Date().addingTimeInterval(Double(graceMs) / 1000.0)
-            while Date() < deadline {
-                let anyAlive = stampedChildren.contains { isPidAlive($0.pid) }
-                if !anyAlive {
-                    return Array(affected).sorted()
-                }
-                usleep(40_000)
-            }
-        }
-
-        for child in stampedChildren where isPidAlive(child.pid) {
-            if let meta = bsdMeta(for: child.pid), child.startTimeSec > 0, meta.startTimeSec != child.startTimeSec {
-                continue
-            }
-            let currentPath = executablePath(for: child.pid) ?? ""
-            if currentPath.hasSuffix("/ClaudeGuard") || currentPath.contains("/ClaudeGuard.app/") {
-                continue
-            }
-            if Darwin.kill(child.pid, SIGKILL) == 0 {
-                affected.insert(child.pid)
-            }
-        }
-        return Array(affected).sorted()
-    }
-
-    /// 熔断秒杀：先原子 SIGSTOP 全部受控进程阻止主进程继续派生新 Helper，再先主后子 SIGKILL
-    @discardableResult
-    static func killAllClaudeImmediately(
-        claudeAppPath: String = "/Applications/Claude.app",
-        bundleMap: [pid_t: String]? = nil
-    ) -> [pid_t] {
-        var killed: Set<pid_t> = []
-        let firstPass = findClaudeProcesses(claudeAppPath: claudeAppPath, bundleMap: bundleMap)
-        for proc in firstPass {
-            _ = Darwin.kill(proc.pid, SIGSTOP)
-        }
-        let sortedFirst = firstPass.sorted { ($0.isMainProcess ? 0 : 1) < ($1.isMainProcess ? 0 : 1) }
-        for proc in sortedFirst {
-            _ = Darwin.kill(proc.pid, SIGKILL)
-            killed.insert(proc.pid)
-        }
-        if !firstPass.isEmpty {
-            usleep(40_000)
-            let secondPass = findClaudeProcesses(claudeAppPath: claudeAppPath, bundleMap: bundleMap)
-            for proc in secondPass {
-                _ = Darwin.kill(proc.pid, SIGKILL)
-                killed.insert(proc.pid)
-            }
-        }
-        return Array(killed).sorted()
-    }
-
-    /// 熔断秒杀所有运行中的 Claude Code CLI 进程（严守防误杀红线，先 SIGSTOP 再 SIGKILL）
-    @discardableResult
-    static func killAllClaudeCliImmediately(
-        claudeAppPath: String = "/Applications/Claude.app"
-    ) -> [pid_t] {
-        var killed: Set<pid_t> = []
-        let firstPass = findClaudeCliProcesses(claudeAppPath: claudeAppPath)
-        for proc in firstPass {
-            _ = Darwin.kill(proc.pid, SIGSTOP)
-        }
-        for proc in firstPass {
-            _ = Darwin.kill(proc.pid, SIGKILL)
-            killed.insert(proc.pid)
-        }
-        if !firstPass.isEmpty {
-            usleep(40_000)
-            let secondPass = findClaudeCliProcesses(claudeAppPath: claudeAppPath)
-            for proc in secondPass {
-                _ = Darwin.kill(proc.pid, SIGKILL)
-                killed.insert(proc.pid)
-            }
-        }
-        return Array(killed).sorted()
-    }
-
-    /// 向运行中的 Claude Code CLI 进程发送优雅退出信号 (SIGTERM)
-    @discardableResult
-    static func requestGracefulTerminationForClaudeCli(
-        claudeAppPath: String = "/Applications/Claude.app"
-    ) -> [pid_t] {
-        let procs = findClaudeCliProcesses(claudeAppPath: claudeAppPath)
-        for proc in procs {
-            _ = Darwin.kill(proc.pid, SIGTERM)
-        }
-        return procs.map(\.pid).sorted()
-    }
-
-    /// 精准强杀单个逃逸的 Ring 2 派生子进程（校验启动时间戳与非自杀防线，防 PID 复用误杀）
-    @discardableResult
-    static func killDerivedChildSafely(_ child: DerivedChildProcessInfo) -> Bool {
-        let selfPid = ProcessInfo.processInfo.processIdentifier
-        guard child.pid > 1, child.pid != selfPid else { return false }
-        if let meta = bsdMeta(for: child.pid), child.startTimeSec > 0, meta.startTimeSec != child.startTimeSec {
-            return false
-        }
-        let currentPath = executablePath(for: child.pid) ?? ""
-        if currentPath.hasSuffix("/ClaudeGuard") || currentPath.contains("/ClaudeGuard.app/") {
-            return false
-        }
-        return Darwin.kill(child.pid, SIGKILL) == 0
-    }
-
-    /// 休眠保活冻结闸门：对所有 Ring 1 Claude 进程发 SIGSTOP（0ms 冻结，100% 保留窗口与草稿，杜绝唤醒抖动发包）
-    @discardableResult
-    static func freezeClaudeProcesses(
-        claudeAppPath: String = "/Applications/Claude.app",
-        bundleMap: [pid_t: String]? = nil
-    ) -> [pid_t] {
-        let procs = findClaudeProcesses(claudeAppPath: claudeAppPath, bundleMap: bundleMap)
-        var frozen: [pid_t] = []
-        for proc in procs {
-            if Darwin.kill(proc.pid, SIGSTOP) == 0 {
-                frozen.append(proc.pid)
-            }
-        }
-        return frozen.sorted()
-    }
-
-    /// 唤醒复检通过后解冻（复核进程仍属于 Claude 才发 SIGCONT）
-    @discardableResult
-    static func unfreezeClaudeProcesses(
-        _ pids: [pid_t],
-        claudeAppPath: String = "/Applications/Claude.app"
-    ) -> [pid_t] {
-        let selfPid = ProcessInfo.processInfo.processIdentifier
-        var resumed: [pid_t] = []
-        for pid in pids where pid > 1 && pid != selfPid {
-            let path = executablePath(for: pid) ?? ""
-            guard isTargetClaudeProcess(pid: pid, executablePath: path, bundleIdentifier: nil, claudeAppPath: claudeAppPath, selfPid: selfPid) else {
-                continue
-            }
-            if Darwin.kill(pid, SIGCONT) == 0 {
-                resumed.append(pid)
-            }
-        }
-        return resumed
-    }
-
-    /// 清理残留或休眠切断：对残留进程先 SIGTERM 最多等 graceMs，超时 SIGKILL（graceMs == 0 时直接 SIGKILL）
-    @discardableResult
-    static func terminateClaudeGracefullyThenKill(
-        claudeAppPath: String = "/Applications/Claude.app",
-        graceMs: Int = 300
-    ) -> [pid_t] {
-        if graceMs <= 0 {
-            return killAllClaudeImmediately(claudeAppPath: claudeAppPath)
-        }
-        let initial = findClaudeProcesses(claudeAppPath: claudeAppPath)
-        guard !initial.isEmpty else { return [] }
-
-        var affected: Set<pid_t> = []
-        for proc in initial {
-            _ = Darwin.kill(proc.pid, SIGTERM)
-            affected.insert(proc.pid)
-        }
-
-        let deadline = Date().addingTimeInterval(Double(graceMs) / 1000.0)
-        while Date() < deadline {
-            let remaining = findClaudeProcesses(claudeAppPath: claudeAppPath)
-            if remaining.isEmpty {
-                return Array(affected).sorted()
-            }
-            usleep(30_000)
-        }
-
-        let stubborn = findClaudeProcesses(claudeAppPath: claudeAppPath)
-        for proc in stubborn {
-            _ = Darwin.kill(proc.pid, SIGKILL)
-            affected.insert(proc.pid)
-        }
-        return Array(affected).sorted()
-    }
-
-    /// 合盖休眠时可选关闭 Donut Browser（强杀前复核可执行路径防 PID 复用误杀）
-    @discardableResult
-    static func terminateDonutOnSleep(graceMs: Int = 300) -> [pid_t] {
-        let selfPid = ProcessInfo.processInfo.processIdentifier
-        let bundleMap: [pid_t: String] = Thread.isMainThread
-            ? MainActor.assumeIsolated { snapshotRunningBundleIds() }
-            : [:]
-        var targetPids: [pid_t] = []
-
-        if Thread.isMainThread {
-            for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier == donutBundleId {
-                if app.processIdentifier != selfPid {
-                    _ = app.terminate()
-                    targetPids.append(app.processIdentifier)
-                }
-            }
-        }
-
-        for pid in allProcessIds() where pid != selfPid {
-            let path = executablePath(for: pid) ?? ""
-            let bid = bundleMap[pid]
-            if bid == donutBundleId || path.hasPrefix("/Applications/Donut.app/") {
-                if !targetPids.contains(pid) {
-                    targetPids.append(pid)
-                }
-                _ = Darwin.kill(pid, SIGTERM)
-            }
-        }
-
-        guard !targetPids.isEmpty else { return [] }
-
-        let deadline = Date().addingTimeInterval(Double(max(0, graceMs)) / 1000.0)
-        while Date() < deadline {
-            if targetPids.allSatisfy({ !isPidAlive($0) }) {
-                return targetPids
-            }
-            usleep(30_000)
-        }
-
-        for pid in targetPids where isPidAlive(pid) {
-            let currentPath = executablePath(for: pid) ?? ""
-            if currentPath.hasPrefix("/Applications/Donut.app/") {
-                _ = Darwin.kill(pid, SIGKILL)
-            }
-        }
-        return targetPids
+        pid > 1 && (kill(pid, 0) == 0 || errno == EPERM)
     }
 }

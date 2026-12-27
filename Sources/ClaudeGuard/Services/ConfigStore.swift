@@ -22,7 +22,7 @@ final class ConfigStore: @unchecked Sendable {
     }
 
     func ensureDirectoryExists() throws {
-        try FileManager.default.createDirectory(at: supportDirectoryURL, withIntermediateDirectories: true)
+        try PrivateFile.secureDirectory(supportDirectoryURL)
     }
 
     func load() -> AppConfig {
@@ -37,12 +37,18 @@ final class ConfigStore: @unchecked Sendable {
                 try save(initial)
                 return ConfigLoadResult(config: initial, errorMessage: nil, backupFileURL: nil)
             }
-            let data = try Data(contentsOf: configFileURL)
+            var data = try PrivateFile.read(configFileURL)
+            if var object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+               object.removeValue(forKey: "clashControllerSecret") != nil {
+                data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
+                try PrivateFile.replace(configFileURL, with: data)
+            }
             let decoded = try JSONDecoder().decode(AppConfig.self, from: data)
+            try LocalEndpoints.validate(decoded)
             return ConfigLoadResult(config: decoded.sanitized(), errorMessage: nil, backupFileURL: nil)
         } catch {
             // 损坏配置时自动备份原文件，绝不静默丢弃用户的手动编辑
-            let backupURL = backupCorruptedConfigIfPresent()
+            let backupURL = (error is DecodingError || (error as NSError).code == 3840) ? backupCorruptedConfigIfPresent() : nil
             let fallback = AppConfig.defaultConfig.sanitized()
             let backupNote = backupURL.map { "，已备份至 \($0.lastPathComponent)" } ?? ""
             return ConfigLoadResult(
@@ -55,24 +61,21 @@ final class ConfigStore: @unchecked Sendable {
 
     private func backupCorruptedConfigIfPresent() -> URL? {
         guard FileManager.default.fileExists(atPath: configFileURL.path) else { return nil }
-        let stamp = Int(Date().timeIntervalSince1970)
-        let backupURL = supportDirectoryURL.appendingPathComponent("config.json.corrupt.\(stamp)", isDirectory: false)
+        guard let data = try? PrivateFile.read(configFileURL),
+              !String(decoding: data, as: UTF8.self).localizedCaseInsensitiveContains("secret") else { return nil }
+        let backupURL = supportDirectoryURL.appendingPathComponent("config.json.corrupt.\(UUID().uuidString)")
         do {
-            if FileManager.default.fileExists(atPath: backupURL.path) {
-                try FileManager.default.removeItem(at: backupURL)
-            }
-            try FileManager.default.copyItem(at: configFileURL, to: backupURL)
+            try PrivateFile.replace(backupURL, with: data)
             return backupURL
-        } catch {
-            return nil
-        }
+        } catch { return nil }
     }
 
     func save(_ config: AppConfig) throws {
         try ensureDirectoryExists()
+        try LocalEndpoints.validate(config)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(config.sanitized())
-        try data.write(to: configFileURL, options: [.atomic])
+        try PrivateFile.replace(configFileURL, with: data)
     }
 }

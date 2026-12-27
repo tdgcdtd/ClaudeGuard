@@ -16,7 +16,7 @@ struct SentinelTarget: Equatable, Sendable {
 }
 
 enum SentinelProtocolParser {
-    /// 解析 HTTP CONNECT 首行，如 "CONNECT claude.ai:443 HTTP/1.1" 或 "CONNECT [2606:4700::1]:443 HTTP/1.1"
+    /// 解析 HTTP CONNECT 首行，如 "CONNECT example.invalid:443 HTTP/1.1" 或 "CONNECT [2606:4700::1]:443 HTTP/1.1"
     static func parseHttpConnectTarget(_ headerText: String) -> SentinelTarget? {
         guard let firstLine = headerText.split(whereSeparator: \.isNewline).first else { return nil }
         let parts = firstLine.split(separator: " ")
@@ -35,17 +35,23 @@ enum SentinelProtocolParser {
         let rawUrl = String(parts[1])
         let version = String(parts[2])
 
-        guard let url = URL(string: rawUrl), let host = url.host, !host.isEmpty else {
+        guard let url = URL(string: rawUrl), url.scheme?.lowercased() == "http", url.user == nil, url.password == nil,
+              let rawHost = url.host, !rawHost.isEmpty else {
             return nil
         }
-        let port = url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80)
+        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        let port = url.port ?? 80
+        guard (1...65535).contains(port) else { return nil }
         var path = url.path.isEmpty ? "/" : url.path
         if let query = url.query, !query.isEmpty {
             path += "?\(query)"
         }
         var rebuiltLines = lines
         rebuiltLines[0] = "\(method) \(path) \(version)"
-        rebuiltLines = rebuiltLines.filter { !$0.lowercased().hasPrefix("proxy-connection:") }
+        rebuiltLines = rebuiltLines.filter { line in
+            let name = line.prefix { $0 != ":" }.trimmingCharacters(in: .whitespaces).lowercased()
+            return name != "proxy-connection" && name != "proxy-authorization"
+        }
         let rewritten = rebuiltLines.joined(separator: "\r\n")
         let isV6 = IPv6Address(host) != nil
         let isV4 = IPv4Address(host) != nil
@@ -175,7 +181,7 @@ enum SentinelProtocolParser {
 }
 
 /// 纯原生 Network.framework 双协议本地哨兵代理（同端口同时支持 SOCKS5 + HTTP CONNECT）
-/// 统一经由上游 SOCKS5h 转发，支持 0ms 物理断闸（forceCancel）与 Hold 挂起闸门
+/// 统一经由上游 SOCKS5h 转发，挂起即关闭已有连接并拒绝新连接
 final class LocalSentinelProxy: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.claudeguard.sentinel.proxy", qos: .userInitiated)
     private let lock = NSLock()
@@ -183,175 +189,143 @@ final class LocalSentinelProxy: @unchecked Sendable {
     private var listener: NWListener?
     private var upstreamHost: String = "127.0.0.1"
     private var upstreamPort: Int = 17892
-    private var blockIpv6Targets: Bool = true
-
-    private var isRunning = false
-    private var isHolding = false
     private var activeRelays: [UUID: SentinelRelay] = [:]
-    private var heldConnections: [NWConnection] = []
+    private var boundPort: Int?
+    private var expiry: ContinuousClock.Instant?
+    private var revision = UUID()
+    private let lifetime: TimeInterval
 
-    private(set) var listeningPort: Int?
+    init(lifetime: TimeInterval = 16) {
+        self.lifetime = min(16, max(0.05, lifetime))
+    }
+
+    var listeningPort: Int? { lock.withLock { boundPort } }
     var onSecurityEvent: ((SentinelSecurityEvent) -> Void)?
 
     func start(upstreamHost: String, upstreamPort: Int, blockIpv6Targets: Bool = true) async throws -> Int {
         shutGateImmediately()
-
-        lock.withLock {
-            self.upstreamHost = upstreamHost
-            self.upstreamPort = upstreamPort
-            self.blockIpv6Targets = blockIpv6Targets
-            self.isHolding = false
-            self.isRunning = true
+        guard LocalEndpoints.validProxy(upstreamHost, upstreamPort), blockIpv6Targets else {
+            throw CocoaError(.fileReadInvalidFileName)
         }
-
         let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
         params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
-        let newListener = try NWListener(using: params)
-
-        let boundPort: Int = try await withCheckedThrowingContinuation { continuation in
+        let next = try NWListener(using: params)
+        return try await withCheckedThrowingContinuation { continuation in
             let resumed = ResumeOnceFlag()
-            newListener.stateUpdateHandler = { [weak self] state in
+            next.stateUpdateHandler = { [weak self, weak next] state in
+                guard let self, let next else {
+                    if resumed.tryMark() { continuation.resume(throwing: CancellationError()) }
+                    return
+                }
                 switch state {
                 case .ready:
-                    if let port = newListener.port?.rawValue, port > 0 {
-                        self?.lock.lock()
-                        self?.listener = newListener
-                        self?.listeningPort = Int(port)
-                        self?.lock.unlock()
-                        if resumed.tryMark() {
-                            continuation.resume(returning: Int(port))
-                        }
-                    } else if resumed.tryMark() {
-                        newListener.cancel()
-                        continuation.resume(throwing: NSError(
-                            domain: "ClaudeGuard.Sentinel",
-                            code: -1,
-                            userInfo: [NSLocalizedDescriptionKey: "哨兵代理未能绑定有效本地端口"]
-                        ))
+                    let port = next.port.map { Int($0.rawValue) }
+                    let valid = self.lock.withLock {
+                        guard self.listener === next, let port, port > 0, port != upstreamPort else { return false }
+                        self.boundPort = port
+                        return true
                     }
-                case .failed(let error):
-                    newListener.cancel()
-                    if resumed.tryMark() {
-                        continuation.resume(throwing: error)
+                    if valid, let port {
+                        if resumed.tryMark() { continuation.resume(returning: port) }
+                    } else {
+                        next.cancel()
+                        if resumed.tryMark() { continuation.resume(throwing: CancellationError()) }
                     }
-                case .cancelled:
-                    if resumed.tryMark() {
-                        continuation.resume(throwing: CancellationError())
-                    }
-                default:
-                    break
+                case .failed, .cancelled:
+                    self.shutdown(ifCurrent: next)
+                    if resumed.tryMark() { continuation.resume(throwing: CancellationError()) }
+                default: break
                 }
             }
-
-            newListener.newConnectionHandler = { [weak self] connection in
-                self?.handleIncomingConnection(connection)
+            next.newConnectionHandler = { [weak self, weak next] client in
+                guard let self, let next else { client.forceCancel(); return }
+                self.startRelay(for: client, listener: next)
             }
-
-            newListener.start(queue: self.queue)
+            lock.lock()
+            let old = listener
+            listener = next
+            self.upstreamHost = upstreamHost
+            self.upstreamPort = upstreamPort
+            next.start(queue: queue)
+            lock.unlock()
+            old?.cancel()
+            queue.asyncAfter(deadline: .now() + 4) {
+                if resumed.tryMark() {
+                    next.cancel()
+                    continuation.resume(throwing: CancellationError())
+                }
+            }
         }
-
-        return boundPort
     }
 
-    func setHoldMode(_ holding: Bool) {
+    /// 每次失效都换代。飞行中的旧验证无法解锁新的挂起状态。
+    var verificationID: UUID { lock.withLock { revision } }
+
+    @discardableResult
+    func authorize(after id: UUID) -> Bool {
         lock.lock()
-        isHolding = holding
-        let toRelease: [NWConnection]
-        if !holding && isRunning {
-            toRelease = heldConnections
-            heldConnections.removeAll()
-        } else {
-            toRelease = []
+        guard revision == id, listener != nil, boundPort != nil else { lock.unlock(); return false }
+        if let expiry, expiry <= .now {
+            revokeLocked()
+            return false
         }
+        expiry = .now.advanced(by: .seconds(lifetime))
+        let deadline = expiry
         lock.unlock()
-
-        for conn in toRelease {
-            startRelay(for: conn)
+        queue.asyncAfter(deadline: .now() + lifetime) { [weak self] in
+            self?.expire(ifUnchanged: deadline)
         }
+        return true
     }
 
-    /// 0ms 物理断闸：立即关闭监听并对所有在途客户端/上游连接发送 TCP RST（forceCancel）
-    func shutGateImmediately() {
+    private func expire(ifUnchanged deadline: ContinuousClock.Instant?) {
         lock.lock()
-        isRunning = false
-        isHolding = false
-        let currentListener = listener
-        listener = nil
-        listeningPort = nil
+        guard let deadline, deadline == expiry else { lock.unlock(); return }
+        revokeLocked()
+    }
+
+    var isAuthorized: Bool {
+        lock.withLock { expiry.map { $0 > .now } ?? false }
+    }
+
+    func hold() {
+        lock.lock()
+        revokeLocked()
+    }
+
+    private func revokeLocked() {
+        revision = UUID()
+        expiry = nil
         let relays = Array(activeRelays.values)
         activeRelays.removeAll()
-        let held = heldConnections
-        heldConnections.removeAll()
         lock.unlock()
-
-        currentListener?.newConnectionHandler = nil
-        currentListener?.stateUpdateHandler = nil
-        currentListener?.cancel()
-
-        for conn in held {
-            conn.forceCancel()
-        }
-        for relay in relays {
-            relay.forceAbort()
-        }
+        for relay in relays { relay.forceAbort() }
     }
 
-    func activeConnectionCount() -> Int {
+    func shutGateImmediately() { shutdown(ifCurrent: nil) }
+
+    private func shutdown(ifCurrent expected: NWListener?) {
         lock.lock()
-        defer { lock.unlock() }
-        return activeRelays.count
+        if let expected, listener !== expected { lock.unlock(); return }
+        let current = listener
+        listener = nil
+        boundPort = nil
+        revokeLocked()
+        current?.cancel()
     }
 
-    private func handleIncomingConnection(_ connection: NWConnection) {
-        lock.lock()
-        let running = isRunning
-        let holding = isHolding
-        if !running {
-            lock.unlock()
-            connection.forceCancel()
-            return
-        }
-        if holding {
-            if heldConnections.count < 64 {
-                heldConnections.append(connection)
-                lock.unlock()
-                // Hold 期间最多挂起 12 秒，避免连接池无限滞留
-                queue.asyncAfter(deadline: .now() + 12.0) { [weak self] in
-                    self?.dropHeldIfStillWaiting(connection)
-                }
-            } else {
-                lock.unlock()
-                connection.forceCancel()
-            }
-            return
-        }
-        lock.unlock()
+    func activeConnectionCount() -> Int { lock.withLock { activeRelays.count } }
 
-        startRelay(for: connection)
-    }
-
-    private func dropHeldIfStillWaiting(_ connection: NWConnection) {
+    private func startRelay(for clientConnection: NWConnection, listener: NWListener) {
         lock.lock()
-        if let idx = heldConnections.firstIndex(where: { $0 === connection }) {
-            heldConnections.remove(at: idx)
-            lock.unlock()
-            connection.forceCancel()
-        } else {
-            lock.unlock()
-        }
-    }
-
-    private func startRelay(for clientConnection: NWConnection) {
-        lock.lock()
-        guard isRunning else {
+        guard self.listener === listener, let expiry, expiry > .now, activeRelays.count < 256 else {
             lock.unlock()
             clientConnection.forceCancel()
             return
         }
         let uHost = upstreamHost
         let uPort = upstreamPort
-        let blockV6 = blockIpv6Targets
+        let blockV6 = true
         let id = UUID()
         let relay = SentinelRelay(
             id: id,
@@ -361,16 +335,16 @@ final class LocalSentinelProxy: @unchecked Sendable {
             blockIpv6Targets: blockV6,
             queue: queue,
             onSecurityEvent: { [weak self] event in
-                self?.onSecurityEvent?(event)
+                guard let self, self.lock.withLock({ self.activeRelays[id] != nil }) else { return }
+                self.onSecurityEvent?(event)
             },
             onFinished: { [weak self] finishedId in
                 self?.removeRelay(id: finishedId)
             }
         )
         activeRelays[id] = relay
-        lock.unlock()
-
         relay.start()
+        lock.unlock()
     }
 
     private func removeRelay(id: UUID) {
@@ -396,7 +370,6 @@ private final class SentinelRelay: @unchecked Sendable {
     private enum ClientMode {
         case socks5
         case httpConnect
-        case plainHttp(rewrittenRequest: Data)
     }
 
     let id: UUID
@@ -434,7 +407,12 @@ private final class SentinelRelay: @unchecked Sendable {
         self.onFinished = onFinished
     }
 
+    private var established = false // 仅在串行代理队列上读写
+
     func start() {
+        queue.asyncAfter(deadline: .now() + 8) { [weak self] in
+            if let self, !self.established { self.forceAbort() }
+        }
         client.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready:
@@ -585,6 +563,7 @@ private final class SentinelRelay: @unchecked Sendable {
             return
         }
 
+        guard range.upperBound <= 16_384 else { closeGracefully(); return }
         let headerData = clientBuffer.subdata(in: 0..<range.upperBound)
         clientBuffer.removeSubrange(0..<range.upperBound)
         guard let headerText = String(data: headerData, encoding: .utf8) else {
@@ -594,8 +573,7 @@ private final class SentinelRelay: @unchecked Sendable {
 
         if let connectTarget = SentinelProtocolParser.parseHttpConnectTarget(headerText) {
             inspectAndConnectUpstream(target: connectTarget, mode: .httpConnect)
-        } else if let plain = SentinelProtocolParser.parsePlainHttpProxyTarget(headerText) {
-            inspectAndConnectUpstream(target: plain.target, mode: .plainHttp(rewrittenRequest: plain.rewrittenHeader))
+        // 明文 HTTP 会允许后续请求绕开头部检查，仅接受 CONNECT 和 SOCKS5。
         } else {
             sendHttpErrorAndClose(status: "400 Bad Request")
         }
@@ -629,11 +607,11 @@ private final class SentinelRelay: @unchecked Sendable {
     private func inspectAndConnectUpstream(target: SentinelTarget, mode: ClientMode) {
         guard !aborted else { return }
 
-        if target.isIpv6 && blockIpv6Targets && !SocketAuditor.isLoopbackHost(target.host) {
+        if blockIpv6Targets && (target.isIpv6 || target.host.contains(":")) {
             onSecurityEvent(.blockedIpv6Target(host: target.host, port: target.port))
             switch mode {
             case .socks5: sendSocks5ErrorAndClose(replyCode: 0x02)
-            case .httpConnect, .plainHttp: sendHttpErrorAndClose(status: "403 Forbidden")
+            case .httpConnect: sendHttpErrorAndClose(status: "403 Forbidden")
             }
             return
         }
@@ -687,7 +665,7 @@ private final class SentinelRelay: @unchecked Sendable {
     private func failClientAndClose(mode: ClientMode) {
         switch mode {
         case .socks5: sendSocks5ErrorAndClose(replyCode: 0x04)
-        case .httpConnect, .plainHttp: sendHttpErrorAndClose(status: "502 Bad Gateway")
+        case .httpConnect: sendHttpErrorAndClose(status: "502 Bad Gateway")
         }
     }
 
@@ -776,6 +754,7 @@ private final class SentinelRelay: @unchecked Sendable {
     // MARK: - 4. 完成客户端应答并启动双向背压转发
 
     private func completeHandshakeAndStartRelay(upstream: NWConnection, mode: ClientMode) {
+        established = true
         let startPumps = { [weak self] in
             guard let self, !self.aborted else { return }
             let extraClient = self.clientBuffer
@@ -786,7 +765,8 @@ private final class SentinelRelay: @unchecked Sendable {
             if !extraClient.isEmpty {
                 upstream.send(content: extraClient, completion: .contentProcessed { [weak self] err in
                     if err != nil { self?.closeGracefully(); return }
-                    self?.pump(from: self!.client, to: upstream)
+                    guard let self else { return }
+                    self.pump(from: self.client, to: upstream)
                 })
             } else {
                 self.pump(from: self.client, to: upstream)
@@ -795,7 +775,8 @@ private final class SentinelRelay: @unchecked Sendable {
             if !extraUpstream.isEmpty {
                 self.client.send(content: extraUpstream, completion: .contentProcessed { [weak self] err in
                     if err != nil { self?.closeGracefully(); return }
-                    self?.pump(from: upstream, to: self!.client)
+                    guard let self else { return }
+                    self.pump(from: upstream, to: self.client)
                 })
             } else {
                 self.pump(from: upstream, to: self.client)
@@ -812,11 +793,6 @@ private final class SentinelRelay: @unchecked Sendable {
         case .httpConnect:
             let okReply = Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8)
             client.send(content: okReply, completion: .contentProcessed { [weak self] err in
-                if err != nil { self?.closeGracefully(); return }
-                startPumps()
-            })
-        case .plainHttp(let rewrittenRequest):
-            upstream.send(content: rewrittenRequest, completion: .contentProcessed { [weak self] err in
                 if err != nil { self?.closeGracefully(); return }
                 startPumps()
             })

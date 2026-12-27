@@ -67,13 +67,13 @@ struct StatusPopoverView: View {
     private func bannerPresentation(for phase: GuardPhase) -> (icon: String, title: String, subtitle: String, tint: Color) {
         switch phase {
         case .checking:
-            return ("hourglass.circle.fill", "正在执行 6 项全量环境体检...", "校验本地端口、出口 IP、地区策略、IPv6 与 TLS 握手", .orange)
+            return ("hourglass.circle.fill", "正在检查代理与会话…", "校验端口、双站点出口与地区策略", .orange)
         case .wakingUp:
             return ("moon.zzz.fill", "唤醒恢复中（待复检）", "等待 Wi-Fi 与 Clash Verge 稳定后将自动复检", .orange)
         case .readySafe:
-            return ("checkmark.shield.fill", "环境安全，可启动 Claude Desktop", "6 项体检全绿 · 目标 \(coordinator.config.activePreset.expectedExitIp)", .green)
+            return ("checkmark.shield.fill", "代理预检通过，可受管启动", "仅代表探测路径 · 目标 \(coordinator.config.activePreset.expectedExitIp)", .green)
         case .readyWithWarning(let warn):
-            return ("exclamationmark.shield.fill", "核心安全已通过（含非阻断提醒）", warn, .orange)
+            return ("exclamationmark.shield.fill", "预检通过，仍有提醒", warn, .orange)
         case .blockedPreFlight(let reason):
             return ("xmark.shield.fill", "环境异常，已禁止启动", reason, .red)
         case .guarding(_, let presetId, let pidCount, let cliCount, let childCount, let sentinelPort, _):
@@ -90,15 +90,15 @@ struct StatusPopoverView: View {
             let sentinelSuffix = sentinelPort.map { " · 哨兵 :\($0)" } ?? ""
             return (
                 "lock.shield.fill",
-                "安全 · 守护中（\(presetName)）",
-                "实时防泄露监控中 · \(targetDesc)\(childSuffix)\(sentinelSuffix)",
+                "桌面会话监控中（\(presetName)）",
+                "受管会话监控中 · \(targetDesc)\(childSuffix)\(sentinelSuffix)",
                 .green
             )
         case .frozenOnWake(let presetId, let frozenPids, let reason):
             let presetName = coordinator.config.preset(for: presetId)?.name ?? presetId
             return (
                 "pause.circle.fill",
-                "已安全冻结（\(presetName) · \(frozenPids.count) 进程）",
+                "已冻结（\(presetName) · \(frozenPids.count) 进程）",
                 reason,
                 .orange
             )
@@ -217,20 +217,8 @@ struct StatusPopoverView: View {
 
                             Spacer(minLength: 4)
 
-                            if item.hasResidualClaudeProcess && !coordinator.phase.isGuarding && !coordinator.phase.isFrozen {
-                                Button("一键清理") {
-                                    coordinator.cleanResidualProcesses()
-                                }
-                                .controlSize(.mini)
-                                .buttonStyle(.borderedProminent)
-                                .tint(.red)
-                            } else if item.needsCliProxySync && !coordinator.phase.isGuarding && !coordinator.phase.isFrozen {
-                                Button("同步 CLI 代理") {
-                                    coordinator.syncClaudeCliProxyNow()
-                                }
-                                .controlSize(.mini)
-                                .buttonStyle(.borderedProminent)
-                                .tint(.orange)
+                            if item.hasResidualClaudeProcess {
+                                Text("请手动退出").font(.caption)
                             }
                         }
 
@@ -344,12 +332,12 @@ struct StatusPopoverView: View {
                     .tint(.blue)
                     .controlSize(.large)
                     .disabled(coordinator.isBusyStopping)
-                    .help("先发送正常退出信号保存会话与草稿，3 秒内自动清理任何残留 Helper、CLI 与衍生子进程，不进入熔断锁定态")
+                    .help("断开代理并向本次桌面会话请求退出，请提前保存工作")
 
                     Button {
                         coordinator.triggerEmergencyKillSwitch(
                             reason: "用户手动触发一键紧急熔断",
-                            detail: "主动强杀所有受控 Claude Desktop 与 CLI 进程"
+                            detail: "关闭代理并请求本次桌面会话退出"
                         )
                     } label: {
                         HStack(spacing: 4) {
@@ -362,7 +350,7 @@ struct StatusPopoverView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
                     .controlSize(.large)
-                    .help("0ms 物理断闸并立即 SIGKILL 强杀所有受控进程，进入熔断锁定态")
+                    .help("断开哨兵连接并请求本次会话退出，进入锁定态")
                 }
 
                 if pidCount == 0 && cliCount > 0 {
@@ -424,13 +412,13 @@ struct StatusPopoverView: View {
 
                     Button {
                         coordinator.triggerEmergencyKillSwitch(
-                            reason: "用户手动强杀已冻结的 Claude Desktop",
+                            reason: "用户手动请求退出已冻结的 Claude Desktop",
                             detail: "原冻结 PID 数: \(frozenPids.count)"
                         )
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "bolt.slash.fill")
-                            Text("立即强杀")
+                            Text("立即请求退出")
                         }
                     }
                     .buttonStyle(.borderedProminent)
@@ -493,34 +481,16 @@ struct StatusPopoverView: View {
 
     private var quickTogglesAndFooter: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Toggle("合盖休眠前自动关闭 Claude Desktop", isOn: Binding(
+            Toggle("休眠前请求本次桌面会话退出（关闭时冻结）", isOn: Binding(
                 get: { coordinator.config.killDesktopOnSleep },
                 set: { coordinator.updateToggle(killDesktopOnSleep: $0) }
             ))
             .font(.system(size: 11.5))
 
-            if !coordinator.config.killDesktopOnSleep {
-                Toggle("改为合盖前 SIGSTOP 冻结保活（唤醒复检通过后自动解冻）", isOn: Binding(
-                    get: { coordinator.config.freezeDesktopOnSleep },
-                    set: { coordinator.updateToggle(freezeDesktopOnSleep: $0) }
-                ))
-                .font(.system(size: 11))
-                .padding(.leading, 14)
-            }
+            Text("外部 CLI 未受保护，需使用 run-cli 启动。")
+                .font(.system(size: 11)).foregroundColor(.secondary)
 
-            Toggle("合盖休眠前同时关闭 Donut Browser", isOn: Binding(
-                get: { coordinator.config.killDonutOnSleep },
-                set: { coordinator.updateToggle(killDonutOnSleep: $0) }
-            ))
-            .font(.system(size: 11.5))
-
-            Toggle("自动守护 Claude Code CLI（终端 / Orca 直连防泄露）", isOn: Binding(
-                get: { coordinator.config.guardClaudeCli },
-                set: { coordinator.updateToggle(guardClaudeCli: $0) }
-            ))
-            .font(.system(size: 11.5))
-
-            Toggle("拦截未走代理的手动启动", isOn: Binding(
+            Toggle("提醒外部启动的 Claude 未受保护", isOn: Binding(
                 get: { coordinator.config.guardRogueLaunch },
                 set: { coordinator.updateToggle(guardRogueLaunch: $0) }
             ))

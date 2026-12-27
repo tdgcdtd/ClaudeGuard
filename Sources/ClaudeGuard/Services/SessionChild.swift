@@ -24,7 +24,7 @@ struct SessionChild: Sendable {
 
     private static func members(session: String?, excluding: Set<pid_t>) -> [SessionChild] {
         guard let session, UUID(uuidString: session) != nil else { return [] }
-        return ProcessManager.allProcessIds().compactMap { pid in
+        return (ProcessManager.descendants(of: getpid()) ?? []).compactMap { pid in
             guard pid > 1, pid != getpid(), !excluding.contains(pid),
                   let meta = ProcessManager.bsdMeta(for: pid), meta.uid == getuid(), meta.startTimeSec > 0,
                   ProcessManager.procArgsAndEnv(for: pid)?.environment[ProcessManager.sessionEnvKey] == session,
@@ -46,7 +46,9 @@ struct SessionChild: Sendable {
         guard let session, UUID(uuidString: session) != nil else { return [] }
         var affected: Set<pid_t> = []
         func terminateMember(_ child: SessionChild) {
-            if child.session == session, child.currentMeta != nil, kill(child.pid, SIGKILL) == 0 {
+            guard child.session == session, let meta = child.currentMeta else { return }
+            if meta.isStopped { child.resume() }
+            if child.currentMeta != nil, kill(child.pid, SIGTERM) == 0 {
                 affected.insert(child.pid)
             }
         }

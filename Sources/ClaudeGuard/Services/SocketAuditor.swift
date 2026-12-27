@@ -246,11 +246,12 @@ enum SocketAuditor {
         }
 
         var failedPids: [pid_t] = []
-        if !fallbackPids.isEmpty {
-            if let lsofRecords = readSocketsViaLsof(pids: fallbackPids) {
-                allRecords.append(contentsOf: lsofRecords)
-            } else {
-                failedPids = fallbackPids.filter { ProcessManager.isPidAlive($0) }
+        for pid in fallbackPids where ProcessManager.isPidAlive(pid) {
+            if let records = readSocketsViaLsof(pids: [pid]), !records.isEmpty,
+               records.allSatisfy({ $0.pid == pid }) {
+                allRecords.append(contentsOf: records)
+            } else if ProcessManager.isPidAlive(pid) {
+                failedPids.append(pid)
             }
         }
 
@@ -305,9 +306,10 @@ enum SocketAuditor {
                 if err == ESRCH { return [] }
                 return nil
             }
-            if Int(actualBytes) < count * fdStride || attempt == 2 {
+            if Int(actualBytes) < count * fdStride {
                 break
             }
+            if attempt == 2 { return nil }
             count *= 2
         }
 
@@ -322,7 +324,10 @@ enum SocketAuditor {
             let sockInfoSize = Int32(MemoryLayout<socket_fdinfo>.stride)
             errno = 0
             let ret = proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, &sockInfo, sockInfoSize)
-            guard ret == sockInfoSize else { continue }
+            guard ret == sockInfoSize else {
+                if ret <= 0 && (errno == EBADF || errno == ENOENT) { continue }
+                return nil
+            }
 
             let kind = sockInfo.psi.soi_kind
             let family = sockInfo.psi.soi_family
@@ -447,8 +452,7 @@ enum SocketAuditor {
             try process.run()
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
-            // lsof 在进程无匹配 socket 时返回 exitCode == 1 且 stdout 为空，属正常结果
-            guard process.terminationStatus == 0 || process.terminationStatus == 1,
+            guard process.terminationStatus == 0,
                   let text = String(data: data, encoding: .utf8) else {
                 return nil
             }

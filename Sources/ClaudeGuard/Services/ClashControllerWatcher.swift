@@ -10,7 +10,6 @@ struct ClashProxyChange: Equatable, Sendable {
 /// 严禁写入/修改 Clash 配置，仅通过只读 GET /proxies 感知节点切换事件，缩短上游漂移检测滞后
 final class ClashControllerWatcher: @unchecked Sendable {
     private var watchTask: Task<Void, Never>?
-    private var lastGroupSnapshot: [String: String] = [:]
     private let session: URLSession
 
     var onTopologyChanged: (([ClashProxyChange]) -> Void)?
@@ -20,7 +19,11 @@ final class ClashControllerWatcher: @unchecked Sendable {
         cfg.timeoutIntervalForRequest = 2.0
         cfg.timeoutIntervalForResource = 3.0
         cfg.connectionProxyDictionary = [:] // 直连本地回环控制面，不走系统代理
-        self.session = URLSession(configuration: cfg)
+        cfg.httpCookieStorage = nil
+        cfg.urlCredentialStorage = nil
+        cfg.urlCache = nil
+        cfg.httpShouldSetCookies = false
+        self.session = URLSession(configuration: cfg, delegate: DenyRedirect(), delegateQueue: nil)
     }
 
     /// 解析 Mihomo GET /proxies 返回的 JSON，提取每个代理组（含 now 字段）的当前节点映射
@@ -55,18 +58,13 @@ final class ClashControllerWatcher: @unchecked Sendable {
     func start(controllerUrl: String, secret: String, intervalSec: Int = 3) {
         stop()
         let trimmed = controllerUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let base = URL(string: trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed),
-              let scheme = base.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else {
-            return
-        }
+        guard let base = LocalEndpoints.controller(trimmed), LocalEndpoints.validSecret(secret) else { return }
         let proxiesURL = base.appendingPathComponent("proxies")
         let sleepNs = UInt64(max(2, intervalSec)) * 1_000_000_000
 
         watchTask = Task { [weak self] in
             guard let self else { return }
-            self.lastGroupSnapshot = [:]
+            var lastGroupSnapshot: [String: String] = [:]
 
             while !Task.isCancelled {
                 var req = URLRequest(url: proxiesURL)
@@ -79,8 +77,8 @@ final class ClashControllerWatcher: @unchecked Sendable {
                    let http = resp as? HTTPURLResponse,
                    http.statusCode == 200,
                    let snapshot = Self.parseProxiesSnapshot(data) {
-                    let changes = Self.diffSnapshots(previous: self.lastGroupSnapshot, current: snapshot)
-                    self.lastGroupSnapshot = snapshot
+                    let changes = Self.diffSnapshots(previous: lastGroupSnapshot, current: snapshot)
+                    lastGroupSnapshot = snapshot
                     if !changes.isEmpty && !Task.isCancelled {
                         self.onTopologyChanged?(changes)
                     }
@@ -94,10 +92,17 @@ final class ClashControllerWatcher: @unchecked Sendable {
     func stop() {
         watchTask?.cancel()
         watchTask = nil
-        lastGroupSnapshot = [:]
     }
 
     deinit {
         stop()
+        session.invalidateAndCancel()
+    }
+}
+
+private final class DenyRedirect: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 }

@@ -14,7 +14,6 @@ final class PresetSettingsDraft: ObservableObject {
     @Published var presetRows: [EditablePresetRow]
     @Published var selectedRowId: UUID?
     @Published var blockedCountriesText: String
-    @Published var allowedLocalIpcPortsText: String
     @Published var feedbackMessage: String?
 
     init(coordinator: GuardCoordinator) {
@@ -24,7 +23,6 @@ final class PresetSettingsDraft: ObservableObject {
         self.presetRows = rows
         self.selectedRowId = rows.first(where: { $0.preset.id == cfg.activeDesktopPresetId })?.rowId ?? rows.first?.rowId
         self.blockedCountriesText = cfg.blockedCountries.joined(separator: ", ")
-        self.allowedLocalIpcPortsText = cfg.allowedLocalIpcPorts.map(String.init).joined(separator: ", ")
         self.feedbackMessage = nil
     }
 
@@ -35,7 +33,6 @@ final class PresetSettingsDraft: ObservableObject {
         self.presetRows = rows
         self.selectedRowId = rows.first(where: { $0.preset.id == cfg.activeDesktopPresetId })?.rowId ?? rows.first?.rowId
         self.blockedCountriesText = cfg.blockedCountries.joined(separator: ", ")
-        self.allowedLocalIpcPortsText = cfg.allowedLocalIpcPorts.map(String.init).joined(separator: ", ")
         self.feedbackMessage = nil
     }
 }
@@ -124,7 +121,7 @@ struct PresetSettingsView: View {
 
     private var globalSettingsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("高级防护与 v2.0 哨兵策略")
+            Text("本次会话的防护策略")
                 .font(.system(size: 12.5, weight: .semibold))
 
             HStack(spacing: 12) {
@@ -138,59 +135,25 @@ struct PresetSettingsView: View {
                 TextField("/Applications/Claude.app", text: $draft.draftConfig.claudeAppPath)
             }
             HStack(spacing: 12) {
-                Text("允许回环 IPC 端口:")
-                    .frame(width: 115, alignment: .trailing)
-                TextField("留空仅放行代理端口，可填逗号分隔端口号如 3000, 8080", text: $draft.allowedLocalIpcPortsText)
-            }
-            HStack(spacing: 12) {
                 Text("Clash API 地址:")
                     .frame(width: 115, alignment: .trailing)
                 TextField("可选只读监控，如 http://127.0.0.1:9097（留空关闭）", text: $draft.draftConfig.clashControllerUrl)
+                    .onChange(of: draft.draftConfig.clashControllerUrl) { _ in draft.draftConfig.clashControllerSecret = "" }
             }
             HStack(spacing: 12) {
                 Text("Clash API Secret:")
                     .frame(width: 115, alignment: .trailing)
-                SecureField("无鉴权留空", text: $draft.draftConfig.clashControllerSecret)
+                SecureField("仅本次运行有效，重启后需重新输入", text: $draft.draftConfig.clashControllerSecret)
             }
 
-            HStack(spacing: 16) {
-                HStack {
-                    Text("端口心跳(秒):")
-                    TextField("", value: $draft.draftConfig.fastProbeIntervalSec, format: .number)
-                        .frame(width: 48)
-                }
-                HStack {
-                    Text("Socket审计(秒):")
-                    TextField("", value: $draft.draftConfig.socketAuditIntervalSec, format: .number)
-                        .frame(width: 48)
-                }
-                HStack {
-                    Text("出口复验(秒):")
-                    TextField("", value: $draft.draftConfig.exitIpVerifyIntervalSec, format: .number)
-                        .frame(width: 48)
-                }
-                Spacer()
+            HStack {
+                Text("出口复验间隔（秒）")
+                Stepper("\(draft.draftConfig.exitIpVerifyIntervalSec)", value: $draft.draftConfig.exitIpVerifyIntervalSec, in: 5...10)
             }
-            .padding(.leading, 12)
-
-            VStack(alignment: .leading, spacing: 5) {
-                Toggle("自动守护 Claude Code CLI（发现终端/Orca 启动 claude 后自动接管 Socket 审计与出口复验）", isOn: $draft.draftConfig.guardClaudeCli)
-                Toggle("自动同步 ~/.claude/settings.json 代理锁至当前活跃预设（确保 CLI 与 Desktop 同区）", isOn: $draft.draftConfig.syncClaudeCliProxy)
-                    .disabled(!draft.draftConfig.guardClaudeCli)
-                    .padding(.leading, 16)
-                Toggle("合盖休眠前自动切断运行中的 Claude Code CLI 进程", isOn: $draft.draftConfig.killCliOnSleep)
-                    .disabled(!draft.draftConfig.guardClaudeCli)
-                    .padding(.leading, 16)
-                Toggle("启用内置双协议本地哨兵代理（推荐：0ms TCP RST 断闸 + 统一 HTTP/SOCKS5 代理 + 拦截 L7 IPv6）", isOn: $draft.draftConfig.useLocalSentinelProxy)
-                Toggle("检测到 IPv6 出口泄露时阻断启动（推荐开启）", isOn: $draft.draftConfig.blockOnIpv6Leak)
-                Toggle("未启用休眠强杀时，合盖自动 SIGSTOP 冻结 Claude 进程（唤醒复检通过后自动解冻）", isOn: $draft.draftConfig.freezeDesktopOnSleep)
-                Toggle("启用 Ring 2 衍生子进程审计（审计 MCP / Node 等由 Claude 派生的子进程直连）", isOn: $draft.draftConfig.auditDerivedChildProcesses)
-                Toggle("Ring 2 衍生子进程直连泄露时连带熔断 Claude 主进程（默认仅强杀泄露子进程并告警）", isOn: $draft.draftConfig.killClaudeOnChildLeak)
-                    .disabled(!draft.draftConfig.auditDerivedChildProcesses)
-                    .padding(.leading, 16)
-            }
-            .toggleStyle(.checkbox)
-            .padding(.top, 2)
+            Text("固定启用哨兵、受限启动和进程树检查。切网或复验失败会断开已有连接。")
+            Text("不接管外部 CLI。请使用 ClaudeGuard run-cli 启动，详见 README。")
+            Text("中立站点探测无法验证每个目标的实际分流，也无法证明系统 DNS 或 IPv6 无泄露。")
+                .foregroundColor(.secondary)
         }
         .font(.system(size: 12))
     }
@@ -210,11 +173,6 @@ struct PresetSettingsView: View {
             }
 
             .disabled(!coordinator.canEditConfig)
-
-            Button("同步 CLI 代理锁") {
-                coordinator.syncClaudeCliProxyNow()
-                draft.feedbackMessage = "已同步 ~/.claude/settings.json"
-            }
 
             if let feedbackMessage = draft.feedbackMessage {
                 Text(feedbackMessage)
@@ -266,10 +224,6 @@ struct PresetSettingsView: View {
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
             .filter { !$0.isEmpty }
-        updated.allowedLocalIpcPorts = draft.allowedLocalIpcPortsText
-            .split(separator: ",")
-            .compactMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-            .filter { (1...65535).contains($0) }
 
         guard coordinator.applyUpdatedConfig(updated) else {
             draft.feedbackMessage = "保存失败，保留原配置"
@@ -286,7 +240,6 @@ struct PresetSettingsView: View {
             draft.selectedRowId = refreshedRows.first(where: { $0.preset.id == savedConfig.activeDesktopPresetId })?.rowId ?? refreshedRows.first?.rowId
         }
         draft.blockedCountriesText = savedConfig.blockedCountries.joined(separator: ", ")
-        draft.allowedLocalIpcPortsText = savedConfig.allowedLocalIpcPorts.map(String.init).joined(separator: ", ")
         draft.feedbackMessage = coordinator.hasPendingConfig ? "守护结束后生效" : "配置已保存"
     }
 }

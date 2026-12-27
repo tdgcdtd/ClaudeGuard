@@ -38,7 +38,7 @@ struct ProxyPreset: Codable, Identifiable, Equatable, Sendable {
         return ProxyPreset(
             id: cleanedId.isEmpty ? UUID().uuidString.lowercased() : cleanedId,
             name: cleanedName.isEmpty ? "未命名预设" : cleanedName,
-            proxyHost: cleanedHost.isEmpty ? "127.0.0.1" : cleanedHost,
+            proxyHost: cleanedHost.isEmpty || cleanedHost.lowercased() == "localhost" ? "127.0.0.1" : cleanedHost,
             proxyPort: (1...65535).contains(proxyPort) ? proxyPort : 17892,
             expectedExitIp: cleanedIp,
             expectedCountry: cleanedCountry,
@@ -95,7 +95,6 @@ struct AppConfig: Codable, Equatable, Sendable {
         case killClaudeOnChildLeak
         case allowedLocalIpcPorts
         case clashControllerUrl
-        case clashControllerSecret
         case guardClaudeCli
         case syncClaudeCliProxy
         case killCliOnSleep
@@ -122,7 +121,7 @@ struct AppConfig: Codable, Equatable, Sendable {
         clashControllerUrl: String = "",
         clashControllerSecret: String = "",
         guardClaudeCli: Bool = true,
-        syncClaudeCliProxy: Bool = true,
+        syncClaudeCliProxy: Bool = false,
         killCliOnSleep: Bool = true
     ) {
         self.activeDesktopPresetId = activeDesktopPresetId
@@ -170,7 +169,7 @@ struct AppConfig: Codable, Equatable, Sendable {
         self.killClaudeOnChildLeak = try c.decodeIfPresent(Bool.self, forKey: .killClaudeOnChildLeak) ?? def.killClaudeOnChildLeak
         self.allowedLocalIpcPorts = try c.decodeIfPresent([Int].self, forKey: .allowedLocalIpcPorts) ?? def.allowedLocalIpcPorts
         self.clashControllerUrl = try c.decodeIfPresent(String.self, forKey: .clashControllerUrl) ?? def.clashControllerUrl
-        self.clashControllerSecret = try c.decodeIfPresent(String.self, forKey: .clashControllerSecret) ?? def.clashControllerSecret
+        self.clashControllerSecret = "" // 本次运行手动填写，永不从磁盘恢复
         self.guardClaudeCli = try c.decodeIfPresent(Bool.self, forKey: .guardClaudeCli) ?? def.guardClaudeCli
         self.syncClaudeCliProxy = try c.decodeIfPresent(Bool.self, forKey: .syncClaudeCliProxy) ?? def.syncClaudeCliProxy
         self.killCliOnSleep = try c.decodeIfPresent(Bool.self, forKey: .killCliOnSleep) ?? def.killCliOnSleep
@@ -205,23 +204,23 @@ struct AppConfig: Codable, Equatable, Sendable {
         presets: defaultPresets,
         blockedCountries: ["CN", "HK", "MO", "RU", "KP", "IR", "SY"],
         claudeAppPath: "/Applications/Claude.app",
-        killDesktopOnSleep: true,
+        killDesktopOnSleep: false,
         killDonutOnSleep: false,
         guardRogueLaunch: true,
-        fastProbeIntervalSec: 2,
-        socketAuditIntervalSec: 3,
-        exitIpVerifyIntervalSec: 25,
+        fastProbeIntervalSec: 1,
+        socketAuditIntervalSec: 1,
+        exitIpVerifyIntervalSec: 5,
         useLocalSentinelProxy: true,
         blockOnIpv6Leak: true,
         freezeDesktopOnSleep: true,
         auditDerivedChildProcesses: true,
-        killClaudeOnChildLeak: false,
+        killClaudeOnChildLeak: true,
         allowedLocalIpcPorts: [],
         clashControllerUrl: "",
         clashControllerSecret: "",
-        guardClaudeCli: true,
-        syncClaudeCliProxy: true,
-        killCliOnSleep: true
+        guardClaudeCli: false,
+        syncClaudeCliProxy: false,
+        killCliOnSleep: false
     )
 
     var activePreset: ProxyPreset {
@@ -268,9 +267,19 @@ struct AppConfig: Codable, Equatable, Sendable {
             .filter { !$0.isEmpty }
         let trimmedApp = claudeAppPath.trimmingCharacters(in: .whitespacesAndNewlines)
         copy.claudeAppPath = trimmedApp.isEmpty ? "/Applications/Claude.app" : trimmedApp
-        copy.fastProbeIntervalSec = max(1, fastProbeIntervalSec)
-        copy.socketAuditIntervalSec = max(1, socketAuditIntervalSec)
-        copy.exitIpVerifyIntervalSec = max(5, exitIpVerifyIntervalSec)
+        // 旧版可选的低保护模式不再生效。外部会话不接管、不写入、不终止。
+        copy.useLocalSentinelProxy = true
+        copy.blockOnIpv6Leak = true
+        copy.auditDerivedChildProcesses = true
+        copy.killClaudeOnChildLeak = true
+        copy.guardClaudeCli = false
+        copy.syncClaudeCliProxy = false
+        copy.killCliOnSleep = false
+        copy.killDonutOnSleep = false
+        copy.freezeDesktopOnSleep = !copy.killDesktopOnSleep
+        copy.fastProbeIntervalSec = 1
+        copy.socketAuditIntervalSec = 1
+        copy.exitIpVerifyIntervalSec = min(10, max(5, exitIpVerifyIntervalSec))
         copy.allowedLocalIpcPorts = Array(Set(allowedLocalIpcPorts.filter { (1...65535).contains($0) })).sorted()
         copy.clashControllerUrl = clashControllerUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         copy.clashControllerSecret = clashControllerSecret.trimmingCharacters(in: .whitespacesAndNewlines)

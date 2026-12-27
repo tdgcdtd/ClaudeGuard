@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="ClaudeGuard"
-APP_BUNDLE="${ROOT_DIR}/${APP_NAME}.app"
+APP_BUNDLE="${ROOT_DIR}/ClaudeGuard-Hardened.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
@@ -13,7 +13,9 @@ cd "${ROOT_DIR}"
 
 echo "==> [1/4] 编译 Release 二进制..."
 BIN_PATH=""
-if swift build -c release --arch arm64 --arch x86_64; then
+if [[ "${1:-}" == "--native" ]]; then
+    swift build -c release -j 4
+elif swift build -c release --arch arm64 --arch x86_64; then
     if [[ -x "${ROOT_DIR}/.build/apple/Products/Release/${APP_NAME}" ]]; then
         BIN_PATH="${ROOT_DIR}/.build/apple/Products/Release/${APP_NAME}"
     fi
@@ -49,19 +51,19 @@ cat > "${INFO_PLIST}" <<'PLIST'
     <key>CFBundleExecutable</key>
     <string>ClaudeGuard</string>
     <key>CFBundleIdentifier</key>
-    <string>com.claudeguard.app</string>
+    <string>com.claudeguard.app.hardened</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
     <string>ClaudeGuard</string>
     <key>CFBundleDisplayName</key>
-    <string>ClaudeGuard</string>
+    <string>ClaudeGuard Hardened</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
     <string>2.2.5</string>
     <key>CFBundleVersion</key>
-    <string>9</string>
+    <string>10</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -83,5 +85,5 @@ echo "==> [4/4] 打包完成！"
 echo "📦 应用路径: ${APP_BUNDLE}"
 echo "🧬 二进制架构: $(file "${MACOS_DIR}/${APP_NAME}")"
 echo "📏 应用体积: $(du -sh "${APP_BUNDLE}" | awk '{print $1}')"
-echo "💡 可直接执行以下命令安装到 /Applications："
-echo "   rm -rf /Applications/${APP_NAME}.app && cp -R \"${APP_BUNDLE}\" /Applications/"
+echo "仅本机临时签名，未安装。运行本地回环自检..."
+"${MACOS_DIR}/${APP_NAME}" check-isolation
