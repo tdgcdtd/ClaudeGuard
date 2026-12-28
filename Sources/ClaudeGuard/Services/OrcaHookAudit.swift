@@ -133,6 +133,9 @@ extension SocketAuditor {
     /// 仅在原规则拒绝了 CLI 的本机连接时按需核验，不影响 Desktop 与子进程的判定。
     static func auditWithCLI(pids: [pid_t], cliPids: Set<pid_t>, allowed: Set<Int>,
                              config: AppConfig, bundles: [pid_t: String], sentinel: Int? = nil) -> SocketAuditOutcome {
+        // 记录采样前身份，防止将旧 PID 的连接归给新实例。
+        var identities: [pid_t:ProcessManager.BsdProcessMeta] = [:]
+        for pid in cliPids { identities[pid] = ProcessManager.bsdMeta(for: pid) }
         var outcome = auditProcessesWithStatus(pids: pids, allowedLoopbackPorts: allowed)
         let candidates = outcome.leaks.filter { cliPids.contains($0.pid) && $0.isHookCandidate }
         guard !candidates.isEmpty else { return outcome }
@@ -147,8 +150,12 @@ extension SocketAuditor {
         outcome.verifyOrcaHook(cliPids: cliPids, reserved: reserved, evidence: evidence, configuredPort: configuredPort)
         if outcome.leaks.contains(where: { cliPids.contains($0.pid) && $0.isHookCandidate && $0.observedLocalListener }) {
             if let configuredPort { reserved.insert(configuredPort) }
-            let teams = TeamIdentity.resolve(cliPids)
-            outcome.verifyTeamIPC(teams: teams, reserved: reserved)
+            outcome.verifySelfIPC(cliPids: cliPids, reserved: reserved) { pid in
+                TeamIdentity.signedInstance(pid, before: identities[pid])
+            }
+            if outcome.leaks.contains(where: { cliPids.contains($0.pid) && $0.isHookCandidate && $0.observedLocalListener }) {
+                outcome.verifyTeamIPC(teams: TeamIdentity.resolve(cliPids), reserved: reserved)
+            }
         }
         if outcome.leaks.contains(where: { cliPids.contains($0.pid) && $0.isHookCandidate }) {
             outcome.describeUnverifiedPeers(outcome.loopbackConnections, source: "受审计进程")

@@ -90,6 +90,10 @@ struct TeamIPCTests {
         #expect(leak.auditDetail.contains("反向连接"))
         #expect(leak.observedLocalListener)
         let rest = audit.leaks.filter { $0.localPort != port }
+        var standalone = audit
+        standalone.verifySelfIPC(cliPids: [pid], reserved: []) { $0 == pid }
+        #expect(standalone.leaks == rest)
+        #expect(standalone.verifiedHooks.contains { $0.localPort == port })
         audit.verifyTeamIPC(teams: [pid:pid], reserved: [])
         #expect(audit.leaks == rest)
         #expect(audit.verifiedHooks.contains { $0.localPort == port })
